@@ -1,0 +1,2252 @@
+//! End-to-end tests: spawn the compiled `mu3` binary against temp dirs and real temp git repos.
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+use tempfile::{tempdir, TempDir};
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+struct Env {
+    _dir: TempDir,
+    root: PathBuf,
+    db: PathBuf,
+}
+
+fn env() -> Env {
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let db = root.join("state").join("mu3.db");
+    Env {
+        _dir: dir,
+        root,
+        db,
+    }
+}
+
+struct Res {
+    code: i32,
+    json: Value,
+    raw: String,
+}
+
+impl Res {
+    fn data(&self) -> &Value {
+        &self.json["data"]
+    }
+    fn err_code(&self) -> &str {
+        self.json["error"]["code"].as_str().unwrap_or("")
+    }
+    fn violation_codes(&self) -> Vec<String> {
+        self.json["error"]["details"]["violations"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|v| v["code"].as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+fn run_bin(env: &Env, args: &[&str]) -> Res {
+    run_bin_in(env, None, args)
+}
+
+/// Like [`run_bin`], optionally with `$HOME` pointed at a temp dir.
+fn run_bin_in(env: &Env, home: Option<&Path>, args: &[&str]) -> Res {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mu3"));
+    cmd.env_remove("MU3_DB").env_remove("XDG_STATE_HOME");
+    if let Some(h) = home {
+        cmd.env("HOME", h);
+    }
+    let out = cmd
+        .arg("--db")
+        .arg(&env.db)
+        .args(args)
+        .output()
+        .expect("spawn mu3");
+    let raw = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let trimmed = raw.trim_end_matches('\n');
+    assert!(
+        !trimmed.contains('\n'),
+        "stdout must be exactly one JSON line, got:\n{raw}\nstderr: {stderr}"
+    );
+    let json: Value = serde_json::from_str(trimmed)
+        .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {raw:?}\nstderr: {stderr}"));
+    assert_eq!(json["v"], 1, "{raw}");
+    assert!(json["ok"].is_boolean(), "{raw}");
+    assert!(json["next"].is_array(), "{raw}");
+    let code = out.status.code().expect("exit code");
+    // ok <=> exit 0, and the envelope agrees with the exit code.
+    assert_eq!(
+        json["ok"].as_bool().unwrap(),
+        code == 0,
+        "{raw} (exit {code})"
+    );
+    Res { code, json, raw }
+}
+
+/// Run and require success.
+fn ok(env: &Env, args: &[&str]) -> Res {
+    let r = run_bin(env, args);
+    assert_eq!(r.code, 0, "mu3 {args:?} failed: {}", r.raw);
+    r
+}
+
+/// Run and require a specific exit code + error code.
+fn refused(env: &Env, args: &[&str], code: i32, err_code: &str) -> Res {
+    let r = run_bin(env, args);
+    assert_eq!(r.code, code, "mu3 {args:?}: {}", r.raw);
+    assert_eq!(r.err_code(), err_code, "mu3 {args:?}: {}", r.raw);
+    r
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "user.name=mu3 test",
+            "-c",
+            "user.email=mu3@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_repo(env: &Env) -> PathBuf {
+    let repo = env.root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("base.txt"), "base\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "base"]);
+    repo
+}
+
+/// `git worktree add -b <branch> <root>/<dir>`; returns the worktree path.
+fn add_worktree(env: &Env, repo: &Path, dir: &str, branch: &str) -> PathBuf {
+    let wt = env.root.join(dir);
+    git(
+        repo,
+        &["worktree", "add", "-b", branch, wt.to_str().unwrap()],
+    );
+    fs::canonicalize(&wt).unwrap()
+}
+
+fn commit_file(wt: &Path, file: &str, content: &str) -> String {
+    fs::write(wt.join(file), content).unwrap();
+    git(wt, &["add", "."]);
+    git(wt, &["commit", "-m", &format!("add {file}")]);
+    git(wt, &["rev-parse", "HEAD"])
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+fn str_of(v: &Value) -> String {
+    v.as_str().unwrap().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Parse errors are JSON and exit 5 (never clap's 2)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_errors_emit_json_envelope_and_exit_5() {
+    let e = env();
+    for args in [
+        vec!["bogus-verb"],
+        vec!["ws"],
+        vec!["unit", "state", "--ws", "w", "t1", "not-a-status"],
+        vec!["ws", "init"],
+        vec!["run", "dispose", "x", "kept"],
+        vec!["effect", "resolve", "id", "--reason", "r"],
+        vec![
+            "effect",
+            "resolve",
+            "id",
+            "--applied",
+            "--not-applied",
+            "--reason",
+            "r",
+        ],
+        vec!["land", "record", "--ws", "w", "t1", "--landed-sha", "abc"],
+    ] {
+        let r = run_bin(&e, &args);
+        assert_eq!(r.code, 5, "{args:?}: {}", r.raw);
+        assert_eq!(r.json["ok"], false, "{args:?}");
+        assert_eq!(r.err_code(), "CLI_USAGE", "{args:?}: {}", r.raw);
+        assert!(r.json["error"]["message"].as_str().unwrap().len() > 3);
+    }
+    // No arguments at all is also a usage error.
+    let out = Command::new(env!("CARGO_BIN_EXE_mu3")).output().unwrap();
+    assert_eq!(out.status.code(), Some(5));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "CLI_USAGE");
+}
+
+#[test]
+fn help_and_version_are_json_ok() {
+    let e = env();
+    let r = ok(&e, &["--version"]);
+    assert!(r.data()["version"].as_str().unwrap().contains("mu3"));
+    let r = ok(&e, &["--help"]);
+    assert!(r.data()["help"].as_str().unwrap().contains("Usage"));
+}
+
+// ---------------------------------------------------------------------------
+// 2. Full local coding lifecycle
+// ---------------------------------------------------------------------------
+
+#[test]
+fn full_local_coding_lifecycle() {
+    let e = env();
+    let repo = init_repo(&e);
+    let main0 = git(&repo, &["rev-parse", "HEAD"]);
+
+    let r = ok(&e, &["ws", "init", "lc", "--repo", s(&repo)]);
+    assert_eq!(r.data()["workstream"]["target_ref"], "refs/heads/main");
+    ok(
+        &e,
+        &[
+            "unit", "add", "--ws", "lc", "goal", "The goal", "--kind", "goal",
+        ],
+    );
+    ok(&e, &["unit", "add", "--ws", "lc", "t1", "Implement it"]);
+    ok(&e, &["unit", "edge", "--ws", "lc", "t1", "goal"]);
+
+    let r = ok(&e, &["run", "reserve", "--ws", "lc", "--unit", "t1"]);
+    let run_id = str_of(&r.data()["run"]["id"]);
+    assert_eq!(r.data()["run"]["status"], "reserved");
+
+    // Raw SHA flags do not exist: mu3 only ever observes them.
+    let r = run_bin(&e, &["run", "bind", &run_id, "--base-sha", "deadbeef"]);
+    assert_eq!(r.code, 5, "{}", r.raw);
+
+    let wt = add_worktree(&e, &repo, "wt-t1", "feat-t1");
+    let r = ok(
+        &e,
+        &[
+            "run",
+            "bind",
+            &run_id,
+            "--worktree",
+            s(&wt),
+            "--session-ref",
+            "thread-1",
+        ],
+    );
+    assert_eq!(r.data()["run"]["status"], "running");
+    assert_eq!(
+        r.data()["run"]["base_sha"],
+        main0.as_str(),
+        "base_sha is observed"
+    );
+    assert_eq!(r.data()["run"]["head_sha"], main0.as_str());
+    assert_eq!(r.data()["run"]["branch"], "feat-t1");
+    assert_eq!(r.data()["run"]["session_ref"], "thread-1");
+    assert_eq!(r.data()["observed"]["source"], "git");
+
+    // No commit yet: an empty diff cannot be settled as done.
+    refused(
+        &e,
+        &["run", "settle", &run_id, "--status", "done"],
+        2,
+        "EMPTY_DIFF",
+    );
+
+    let head = commit_file(&wt, "feature.txt", "feature\n");
+    let r = ok(
+        &e,
+        &[
+            "run",
+            "settle",
+            &run_id,
+            "--status",
+            "done",
+            "--summary",
+            "did it",
+        ],
+    );
+    assert_eq!(r.data()["run"]["status"], "done");
+    assert_eq!(
+        r.data()["run"]["head_sha"],
+        head.as_str(),
+        "head_sha is observed"
+    );
+    assert_eq!(r.data()["has_non_empty_diff"], true);
+    assert_eq!(r.data()["run"]["summary"], "did it");
+
+    let r = ok(&e, &["unit", "get", "--ws", "lc", "t1"]);
+    assert_eq!(r.data()["unit"]["current_run_id"], run_id.as_str());
+
+    // Not landed yet: the Close Guard refuses with LANDING_NOT_SOLID.
+    let r = refused(
+        &e,
+        &["unit", "state", "--ws", "lc", "t1", "done"],
+        2,
+        "CLOSE_GUARD",
+    );
+    assert!(
+        r.violation_codes()
+            .contains(&"LANDING_NOT_SOLID".to_string()),
+        "{}",
+        r.raw
+    );
+    let r = ok(&e, &["land", "check", "--ws", "lc", "t1"]);
+    assert_eq!(r.data()["solid"], false);
+    assert!(
+        ["unverified", "patch"].contains(&r.data()["rung"].as_str().unwrap()),
+        "{}",
+        r.raw
+    );
+
+    // Dry-run refusal is structured and exits 2.
+    let r = refused(
+        &e,
+        &["unit", "state", "--ws", "lc", "t1", "done", "--dry-run"],
+        2,
+        "CLOSE_GUARD",
+    );
+    assert_eq!(r.json["error"]["details"]["would_pass"], false);
+
+    // Attesting something that is not on the target is refused.
+    let r = refused(
+        &e,
+        &[
+            "land",
+            "record",
+            "--ws",
+            "lc",
+            "t1",
+            "--landed-sha",
+            &head,
+            "--landed-base-sha",
+            &main0,
+        ],
+        2,
+        "ATTESTATION_REJECTED",
+    );
+    assert!(r.json["error"]["details"]["rung"].as_str().is_some());
+
+    // Squash-merge onto main (primary checkout), then attest.
+    git(&repo, &["merge", "--squash", "feat-t1"]);
+    git(&repo, &["commit", "-m", "squash feat-t1"]);
+    let landed = git(&repo, &["rev-parse", "HEAD"]);
+    assert_ne!(landed, head, "squash produces a different commit");
+    let r = ok(
+        &e,
+        &[
+            "land",
+            "record",
+            "--ws",
+            "lc",
+            "t1",
+            "--landed-sha",
+            &landed,
+            "--landed-base-sha",
+            &main0,
+        ],
+    );
+    assert_eq!(r.data()["landing"]["rung"], "attested", "{}", r.raw);
+    assert_eq!(r.data()["solid"], true);
+    let r = ok(&e, &["land", "check", "--ws", "lc", "t1"]);
+    assert_eq!(r.data()["rung"], "attested");
+    assert_eq!(r.data()["solid"], true);
+
+    // Closing the workstream early is refused (goal still open) — dry-run shows why.
+    let r = refused(&e, &["ws", "close", "lc", "--dry-run"], 2, "CLOSE_GUARD");
+    assert_eq!(r.json["ok"], false);
+    assert!(
+        r.violation_codes()
+            .contains(&"UNITS_NOT_TERMINAL".to_string()),
+        "{}",
+        r.raw
+    );
+
+    let r = ok(&e, &["unit", "state", "--ws", "lc", "t1", "done"]);
+    assert_eq!(r.data()["unit"]["status"], "done");
+    let r = ok(&e, &["unit", "state", "--ws", "lc", "goal", "done"]);
+    assert_eq!(r.data()["unit"]["status"], "done");
+
+    let r = ok(&e, &["ws", "close", "lc", "--dry-run"]);
+    assert_eq!(r.data()["would_pass"], true);
+    let r = ok(&e, &["ws", "close", "lc"]);
+    assert_eq!(r.data()["closed"], true);
+    assert_eq!(r.data()["workstream"]["status"], "closed");
+
+    // Everything mutating is refused on a closed workstream until reopened.
+    refused(
+        &e,
+        &["unit", "add", "--ws", "lc", "late", "Late"],
+        2,
+        "WORKSTREAM_CLOSED",
+    );
+    let r = ok(&e, &["ws", "reopen", "lc", "--reason", "one more thing"]);
+    assert_eq!(r.data()["workstream"]["status"], "open");
+
+    // Query verbs.
+    let r = ok(&e, &["status", "--ws", "lc"]);
+    assert_eq!(r.data()["units"].as_array().unwrap().len(), 2);
+    ok(&e, &["next", "--ws", "lc"]);
+    let r = ok(&e, &["log", "list", "--ws", "lc", "--kind", "mutation"]);
+    assert!(r.data()["count"].as_i64().unwrap() >= 2, "{}", r.raw);
+    let r = ok(&e, &["run", "list", "--ws", "lc", "--unit", "t1"]);
+    assert_eq!(r.data()["count"], 1);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Tournament wave
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tournament_wave_lifecycle() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "tw", "--repo", s(&repo)]);
+    ok(&e, &["unit", "add", "--ws", "tw", "t1", "Contested work"]);
+
+    let mut arms = vec![];
+    for (i, name) in ["arm1", "arm2"].iter().enumerate() {
+        let r = ok(
+            &e,
+            &[
+                "run",
+                "reserve",
+                "--ws",
+                "tw",
+                "--unit",
+                "t1",
+                "--wave",
+                "w1",
+                "--kind",
+                "work",
+                "--harness",
+                "claude",
+            ],
+        );
+        let id = str_of(&r.data()["run"]["id"]);
+        let wt = add_worktree(&e, &repo, &format!("wt-{name}"), name);
+        ok(&e, &["run", "bind", &id, "--worktree", s(&wt)]);
+        let head = commit_file(&wt, &format!("{name}.txt"), &format!("{i}\n"));
+        let r = ok(&e, &["run", "settle", &id, "--status", "done"]);
+        assert_eq!(r.data()["run"]["head_sha"], head.as_str());
+        arms.push((id, wt, head));
+    }
+    let (arm1, wt1, _head1) = &arms[0];
+    let (arm2, _wt2, head2) = &arms[1];
+
+    // Waved arms never become current implicitly.
+    let r = ok(&e, &["unit", "get", "--ws", "tw", "t1"]);
+    assert!(r.data()["unit"]["current_run_id"].is_null(), "{}", r.raw);
+
+    // No implicit drops.
+    let r = refused(
+        &e,
+        &["unit", "state", "--ws", "tw", "t1", "done"],
+        2,
+        "CLOSE_GUARD",
+    );
+    assert!(
+        r.violation_codes().contains(&"UNDISPOSED_ARMS".to_string()),
+        "{}",
+        r.raw
+    );
+
+    // Dirty worktree refuses `kept` ...
+    fs::write(wt1.join("scratch.txt"), "oops\n").unwrap();
+    let r = refused(
+        &e,
+        &["run", "dispose", arm1, "kept", "--reason", "best"],
+        2,
+        "WORKTREE_DIRTY",
+    );
+    assert_eq!(r.json["error"]["details"]["untracked_count"], 1);
+    // ... and `deferred`, but not `dropped`.
+    refused(
+        &e,
+        &["run", "dispose", arm1, "deferred", "--reason", "later"],
+        2,
+        "WORKTREE_DIRTY",
+    );
+    // Clean again: kept succeeds and becomes current.
+    fs::remove_file(wt1.join("scratch.txt")).unwrap();
+    let r = ok(&e, &["run", "dispose", arm1, "kept", "--reason", "best"]);
+    assert_eq!(r.data()["run"]["disposition"], "kept");
+    let r = ok(&e, &["unit", "get", "--ws", "tw", "t1"]);
+    assert_eq!(r.data()["unit"]["current_run_id"], arm1.as_str());
+
+    // Changing a disposition needs --redispose.
+    refused(
+        &e,
+        &["run", "dispose", arm1, "kept", "--reason", "again"],
+        2,
+        "ALREADY_DISPOSED",
+    );
+    // At most one kept arm.
+    refused(
+        &e,
+        &["run", "dispose", arm2, "kept", "--reason", "also"],
+        2,
+        "WINNER_EXISTS",
+    );
+    let r = ok(
+        &e,
+        &[
+            "run",
+            "dispose",
+            arm2,
+            "dropped",
+            "--reason",
+            "lost the tournament",
+        ],
+    );
+    assert_eq!(r.data()["run"]["disposition"], "dropped");
+
+    // A judge failed the losing arm: scoped to subject_sha = arm2.head, so it never blocks the winner.
+    let r = ok(
+        &e,
+        &[
+            "run",
+            "reserve",
+            "--ws",
+            "tw",
+            "--unit",
+            "t1",
+            "--wave",
+            "w1",
+            "--kind",
+            "review",
+            "--subject-sha",
+            head2,
+        ],
+    );
+    let review = str_of(&r.data()["run"]["id"]);
+    let r = ok(
+        &e,
+        &[
+            "run",
+            "settle",
+            &review,
+            "--status",
+            "done",
+            "--verdict",
+            "fail",
+            "--evidence",
+            "ran tests: failed",
+        ],
+    );
+    assert_eq!(r.data()["run"]["verdict"], "fail");
+    // A settled run cannot be settled again (even with a verdict).
+    refused(
+        &e,
+        &[
+            "run",
+            "settle",
+            arm2,
+            "--status",
+            "done",
+            "--verdict",
+            "pass",
+        ],
+        2,
+        "RUN_ALREADY_SETTLED",
+    );
+
+    let r = refused(
+        &e,
+        &["unit", "state", "--ws", "tw", "t1", "done"],
+        2,
+        "CLOSE_GUARD",
+    );
+    let codes = r.violation_codes();
+    assert!(
+        codes.contains(&"LANDING_NOT_SOLID".to_string()),
+        "{}",
+        r.raw
+    );
+    assert!(
+        !codes.contains(&"UNSUPERSEDED_FAIL_VERDICT".to_string()),
+        "losing arm's fail must not block: {}",
+        r.raw
+    );
+    assert!(!codes.contains(&"UNDISPOSED_ARMS".to_string()), "{}", r.raw);
+
+    // Land the winner by squash and attest.
+    let main0 = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["merge", "--squash", "arm1"]);
+    git(&repo, &["commit", "-m", "squash arm1"]);
+    let landed = git(&repo, &["rev-parse", "HEAD"]);
+    let r = ok(
+        &e,
+        &[
+            "land",
+            "record",
+            "--ws",
+            "tw",
+            "t1",
+            "--landed-sha",
+            &landed,
+            "--landed-base-sha",
+            &main0,
+        ],
+    );
+    assert_eq!(r.data()["landing"]["rung"], "attested", "{}", r.raw);
+
+    ok(&e, &["unit", "state", "--ws", "tw", "t1", "done"]);
+    let r = ok(&e, &["ws", "close", "tw"]);
+    assert_eq!(r.data()["closed"], true);
+    assert_eq!(r.data()["forced"], false);
+}
+
+// ---------------------------------------------------------------------------
+// 4. --request-id idempotency
+// ---------------------------------------------------------------------------
+
+#[test]
+fn request_id_replay_and_params_mismatch() {
+    let e = env();
+    let first = ok(&e, &["--request-id", "req-1", "ws", "init", "idem"]);
+    // Replay returns the stored response verbatim and does not re-execute
+    // (a re-execution would fail with WORKSTREAM_EXISTS).
+    let second = ok(&e, &["--request-id", "req-1", "ws", "init", "idem"]);
+    assert_eq!(first.raw, second.raw);
+    assert_eq!(ok(&e, &["ws", "list"]).data()["count"], 1);
+
+    // Same id, different params (or verb) is refused with exit 2.
+    refused(
+        &e,
+        &["--request-id", "req-1", "ws", "init", "other"],
+        2,
+        "REQUEST_ID_PARAMS_MISMATCH",
+    );
+    refused(
+        &e,
+        &["--request-id", "req-1", "ws", "archive", "idem"],
+        2,
+        "REQUEST_ID_PARAMS_MISMATCH",
+    );
+    assert_eq!(
+        ok(&e, &["ws", "list"]).data()["count"],
+        1,
+        "nothing was applied"
+    );
+    assert_eq!(
+        ok(&e, &["ws", "show", "idem"]).data()["workstream"]["status"],
+        "open"
+    );
+
+    // A refused/failed first attempt does not poison the request id: it can be retried.
+    refused(
+        &e,
+        &[
+            "--request-id",
+            "req-2",
+            "unit",
+            "add",
+            "--ws",
+            "nope",
+            "t1",
+            "T",
+        ],
+        1,
+        "NOT_FOUND",
+    );
+    ok(
+        &e,
+        &[
+            "--request-id",
+            "req-2",
+            "unit",
+            "add",
+            "--ws",
+            "idem",
+            "t1",
+            "T",
+        ],
+    );
+    // (different params than the failed attempt would be a mismatch only if the receipt had stuck)
+
+    // Receipts are visible through the read-only SQL verb.
+    let r = ok(
+        &e,
+        &[
+            "sql",
+            "SELECT request_id, verb, status, exit_code FROM request_receipts ORDER BY request_id",
+        ],
+    );
+    let rows = r.data()["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{}", r.raw);
+    assert_eq!(rows[0]["request_id"], "req-1");
+    assert_eq!(rows[0]["verb"], "ws.init");
+    assert_eq!(rows[0]["status"], "done");
+    assert_eq!(rows[0]["exit_code"], 0);
+
+    // Read-only verbs ignore --request-id.
+    ok(&e, &["--request-id", "req-ro", "ws", "list"]);
+    let r = ok(
+        &e,
+        &[
+            "sql",
+            "SELECT COUNT(*) AS n FROM request_receipts WHERE request_id = 'req-ro'",
+        ],
+    );
+    assert_eq!(r.data()["rows"][0]["n"], 0);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Read-only SQL
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sql_is_read_only() {
+    let e = env();
+    ok(&e, &["ws", "init", "q"]);
+    let r = ok(&e, &["sql", "SELECT name, status FROM workstreams"]);
+    assert_eq!(r.data()["rows"][0]["name"], "q");
+    assert_eq!(r.data()["row_count"], 1);
+    assert_eq!(r.data()["truncated"], false);
+    ok(&e, &["sql", "SELECT 1 AS one", "--all"]);
+
+    for bad in [
+        "INSERT INTO workstreams (name, created_at, updated_at) VALUES ('x','t','t')",
+        "UPDATE workstreams SET name = 'z'",
+        "DELETE FROM workstreams",
+        "DROP TABLE workstreams",
+        "PRAGMA user_version = 7",
+        "PRAGMA user_version",
+        "ATTACH DATABASE ':memory:' AS evil",
+        "CREATE TABLE t (x)",
+    ] {
+        let r = run_bin(&e, &["sql", bad]);
+        assert!(
+            r.code == 2 || r.code == 1,
+            "write query must be refused, got exit {} for {bad}: {}",
+            r.code,
+            r.raw
+        );
+        assert_eq!(r.json["ok"], false, "{bad}");
+        assert!(r.json["error"]["code"].is_string(), "{bad}");
+    }
+    // A smuggled second statement is rejected outright and never executed.
+    let r = run_bin(&e, &["sql", "SELECT 1; DELETE FROM workstreams"]);
+    assert_eq!(r.json["ok"], false, "{}", r.raw);
+    assert_eq!(r.json["error"]["code"], "INVALID_INPUT", "{}", r.raw);
+    let r = ok(&e, &["sql", "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<3) SELECT COUNT(*) AS c FROM n"]);
+    assert_eq!(r.data()["rows"][0]["c"], 3);
+    // The database is unchanged.
+    let r = ok(&e, &["sql", "SELECT COUNT(*) AS n FROM workstreams"]);
+    assert_eq!(r.data()["rows"][0]["n"], 1);
+    let r = ok(&e, &["sql", "SELECT name FROM workstreams"]);
+    assert_eq!(r.data()["rows"][0]["name"], "q");
+    // Empty SQL is an error envelope, not a crash.
+    let r = run_bin(&e, &["sql", "  "]);
+    assert_ne!(r.code, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Plugin CLI roundtrip with a mock plugin
+// ---------------------------------------------------------------------------
+
+const PLUGIN_TEMPLATE: &str = r#"#!/bin/sh
+read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+eid=$(printf '%s' "$line" | sed -n 's/.*"effect_id":"\([^"]*\)".*/\1/p')
+case "$line" in
+  *'"method":"plugin.hello"'*)
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"protocol":1,"name":"fake","version":"0.1","seams":{"host":{"harnesses":["*"],"idempotent_effects":true},"link":{"harnesses":["*"],"idempotent_effects":true},"workspace":{"harnesses":["*"],"idempotent_effects":true}}}}\n' "$id" ;;
+@ARMS@
+  *)
+    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"method not found"}}\n' "$id" ;;
+esac
+"#;
+
+const GOOD_ARMS: &str = r#"  *'"method":"host.acquire"'*)
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"host_ref":"h-%s","meta":{"region":"x"}}}\n' "$id" "$eid" ;;
+  *'"method":"host.status"'*)
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"state":"ready","age_ms":5}}\n' "$id" ;;
+  *'"method":"link.check"'*)
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"latency_ms":1.5}}\n' "$id" ;;
+  *'"method":"host.release"'*)
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"released":true}}\n' "$id" ;;
+  *'"method":"workspace.prepare"'*)
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"path":"/remote/ws/%s","branch":"mu3/remote"}}\n' "$id" "$eid" ;;
+  *'"method":"workspace.status"'*)
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":"mu3/remote","detached":false,"dirty":false,"untracked_count":0}}\n' "$id" ;;
+  *'"method":"workspace.remove"'*)
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"removed":true}}\n' "$id" ;;"#;
+
+/// `human` hosts need a human; everything else crashes without answering (unknown outcome);
+/// `effect.reconcile` says the crashed acquire did apply.
+const FLAKY_ARMS: &str = r#"  *'"method":"host.acquire"'*'"name":"human"'*)
+    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"tap your security key"}}\n' "$id" ;;
+  *'"method":"host.acquire"'*)
+    exit 3 ;;
+  *'"method":"effect.reconcile"'*)
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"state":"applied","result":{"host_ref":"h-reconciled","meta":{}}}}\n' "$id" ;;"#;
+
+fn write_plugin(env: &Env, name: &str, arms: &str) -> PathBuf {
+    let bin_dir = env.root.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = bin_dir.join(name);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&path)
+        .unwrap();
+    f.write_all(PLUGIN_TEMPLATE.replace("@ARMS@", arms).as_bytes())
+        .unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+#[test]
+fn plugin_host_roundtrip() {
+    let e = env();
+    let plug = write_plugin(&e, "fake", GOOD_ARMS);
+
+    let r = ok(&e, &["plugin", "add", "fake", "--", s(&plug)]);
+    assert_eq!(r.data()["plugin"]["name"], "fake");
+    assert_eq!(
+        r.data()["plugin"]["digest_sha256"].as_str().unwrap().len(),
+        64
+    );
+    // Registering again needs --update.
+    refused(
+        &e,
+        &["plugin", "add", "fake", "--", s(&plug)],
+        2,
+        "PLUGIN_EXISTS",
+    );
+    // Relative executables are refused.
+    let r = run_bin(&e, &["plugin", "add", "rel", "--", "relative/plugin"]);
+    assert_ne!(r.code, 0);
+    assert_eq!(r.json["ok"], false);
+
+    let r = ok(&e, &["plugin", "list"]);
+    assert_eq!(r.data()["count"], 1);
+
+    let r = ok(
+        &e,
+        &[
+            "host",
+            "acquire",
+            "h1",
+            "--plugin",
+            "fake",
+            "--repo",
+            "/srv/repo",
+            "--params-json",
+            r#"{"size":"m"}"#,
+        ],
+    );
+    let eff = str_of(&r.data()["effect_id"]);
+    assert_eq!(r.data()["host"]["state"], "ready");
+    assert_eq!(r.data()["host"]["host_ref"], format!("h-{eff}").as_str());
+    assert_eq!(r.data()["host"]["meta"]["region"], "x");
+    let r = ok(
+        &e,
+        &[
+            "sql",
+            &format!("SELECT status, method FROM effects WHERE effect_id = '{eff}'"),
+        ],
+    );
+    assert_eq!(r.data()["rows"][0]["status"], "applied");
+    assert_eq!(r.data()["rows"][0]["method"], "host.acquire");
+
+    // A live host name cannot be acquired twice.
+    refused(
+        &e,
+        &["host", "acquire", "h1", "--plugin", "fake"],
+        2,
+        "HOST_EXISTS",
+    );
+    // Bad --params-json is an input error.
+    let r = run_bin(
+        &e,
+        &[
+            "host",
+            "acquire",
+            "h9",
+            "--plugin",
+            "fake",
+            "--params-json",
+            "{nope",
+        ],
+    );
+    assert_eq!(r.code, 1);
+
+    let r = ok(&e, &["host", "check", "h1"]);
+    assert_eq!(r.data()["status"]["state"], "ready");
+    assert_eq!(r.data()["link"]["ok"], true);
+
+    let r = ok(&e, &["host", "list"]);
+    assert_eq!(r.data()["count"], 1);
+
+    // Draining blocks nothing but is visible; release goes through the plugin.
+    let r = ok(&e, &["host", "drain", "h1"]);
+    assert_eq!(r.data()["host"]["state"], "draining");
+    let r = ok(&e, &["host", "release", "h1"]);
+    assert_eq!(r.data()["host"]["state"], "released");
+    refused(&e, &["host", "release", "h1"], 2, "HOST_STATE");
+
+    // The plugin is still referenced by history: removal is refused.
+    refused(&e, &["plugin", "rm", "fake"], 2, "PLUGIN_IN_USE");
+    assert_eq!(ok(&e, &["plugin", "list"]).data()["count"], 1);
+
+    // A released name can be reacquired; an externally-existing host can be added by ref.
+    ok(&e, &["host", "acquire", "h1", "--plugin", "fake"]);
+    let r = ok(
+        &e,
+        &[
+            "host",
+            "add",
+            "ext",
+            "--plugin",
+            "fake",
+            "--host-ref",
+            "ssh://box",
+        ],
+    );
+    assert_eq!(r.data()["host"]["host_ref"], "ssh://box");
+    assert_eq!(r.data()["host"]["state"], "ready");
+    assert_eq!(ok(&e, &["host", "list"]).data()["count"], 2);
+}
+
+#[test]
+fn plugin_digest_change_is_refused_and_flaky_effects_reconcile() {
+    let e = env();
+    let plug = write_plugin(&e, "flaky", FLAKY_ARMS);
+    ok(&e, &["plugin", "add", "flaky", "--", s(&plug)]);
+
+    // exit 3: the plugin needs a human (hardware key tap).
+    let r = refused(
+        &e,
+        &["host", "acquire", "human", "--plugin", "flaky"],
+        3,
+        "HUMAN_NEEDED",
+    );
+    assert!(r.json["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("security key"));
+
+    // Crashing plugin => unknown outcome (exit 1), host row parked as `unknown`.
+    let r = refused(
+        &e,
+        &[
+            "--request-id",
+            "rq-acq",
+            "host",
+            "acquire",
+            "h2",
+            "--plugin",
+            "flaky",
+        ],
+        1,
+        "EFFECT_OUTCOME_UNKNOWN",
+    );
+    let eff = str_of(&r.json["error"]["details"]["effect_id"]);
+    assert_eq!(r.json["next"][0]["argv"][1], "plugin");
+    assert_eq!(r.json["next"][0]["argv"][2], "reconcile");
+    let r = ok(&e, &["host", "list"]);
+    let hosts = r.data()["hosts"].as_array().unwrap();
+    let h2 = hosts.iter().find(|h| h["name"] == "h2").unwrap();
+    assert_eq!(h2["state"], "unknown");
+
+    // Retrying the crashed request id does NOT mint a duplicate effect.
+    let r = refused(
+        &e,
+        &[
+            "--request-id",
+            "rq-acq",
+            "host",
+            "acquire",
+            "h2",
+            "--plugin",
+            "flaky",
+        ],
+        1,
+        "EFFECT_OUTCOME_UNKNOWN",
+    );
+    assert_eq!(r.json["error"]["details"]["effect_id"], eff.as_str());
+    let r = ok(
+        &e,
+        &[
+            "sql",
+            "SELECT COUNT(*) AS n FROM effects WHERE method = 'host.acquire' AND subject_id = 'h2'",
+        ],
+    );
+    assert_eq!(r.data()["rows"][0]["n"], 1, "no duplicate effect");
+
+    // Reconcile settles the effect and repairs the host row.
+    let r = ok(&e, &["plugin", "reconcile", &eff]);
+    assert_eq!(r.data()["effect"]["status"], "applied");
+    assert!(
+        r.data()["repaired"].as_str().unwrap().contains("ready"),
+        "{}",
+        r.raw
+    );
+    let r = ok(&e, &["host", "list"]);
+    let h2 = r.data()["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["name"] == "h2")
+        .cloned()
+        .unwrap();
+    assert_eq!(h2["state"], "ready");
+    assert_eq!(h2["host_ref"], "h-reconciled");
+
+    // Manual resolution only applies to `unknown` effects.
+    refused(
+        &e,
+        &["effect", "resolve", &eff, "--applied", "--reason", "x"],
+        2,
+        "EFFECT_NOT_UNKNOWN",
+    );
+
+    // A changed plugin binary is never executed.
+    let mut f = fs::OpenOptions::new().append(true).open(&plug).unwrap();
+    writeln!(f, "# tampered").unwrap();
+    drop(f);
+    refused(&e, &["host", "check", "h2"], 2, "PLUGIN_DIGEST_CHANGED");
+    // Explicit re-pin lifts it.
+    ok(&e, &["plugin", "add", "flaky", "--update", "--", s(&plug)]);
+}
+
+#[test]
+fn effect_resolve_manual_and_startup_sweep() {
+    let e = env();
+    let plug = write_plugin(&e, "flaky", FLAKY_ARMS);
+    ok(&e, &["plugin", "add", "flaky", "--", s(&plug)]);
+    ok(&e, &["ws", "init", "w"]);
+    // Crash an acquire to get an `unknown` effect with no plugin recovery used.
+    let r = refused(
+        &e,
+        &["host", "acquire", "h3", "--plugin", "flaky"],
+        1,
+        "EFFECT_OUTCOME_UNKNOWN",
+    );
+    let eff = str_of(&r.json["error"]["details"]["effect_id"]);
+    let r = ok(
+        &e,
+        &[
+            "effect",
+            "resolve",
+            &eff,
+            "--not-applied",
+            "--reason",
+            "operator confirmed nothing was created",
+        ],
+    );
+    assert_eq!(r.data()["effect"]["status"], "not_applied");
+    let r = ok(&e, &["host", "list"]);
+    assert_eq!(r.data()["hosts"][0]["state"], "released");
+
+    // Startup sweep: a stale `pending` effect becomes `unknown` on the next invocation.
+    let db = rusqlite::Connection::open(&e.db).unwrap();
+    db.execute(
+        "INSERT INTO effects (effect_id, plugin_name, method, subject_kind, subject_id, params_json, params_hash, status, deadline_at, created_at, updated_at)
+         VALUES ('stale-1', 'flaky', 'host.acquire', 'host', 'x', '{}', 'h', 'pending', '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    ok(&e, &["ws", "list"]);
+    let r = ok(
+        &e,
+        &[
+            "sql",
+            "SELECT status FROM effects WHERE effect_id = 'stale-1'",
+        ],
+    );
+    assert_eq!(r.data()["rows"][0]["status"], "unknown");
+}
+
+// ---------------------------------------------------------------------------
+// Misc invariants through the CLI
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dag_and_log_verbs() {
+    let e = env();
+    ok(&e, &["ws", "init", "d", "--stop-rule", "ship it"]);
+    ok(&e, &["unit", "add", "--ws", "d", "a", "A"]);
+    ok(
+        &e,
+        &[
+            "unit",
+            "add",
+            "--ws",
+            "d",
+            "b",
+            "B",
+            "--kind",
+            "finding",
+            "--placement",
+            "remote_loop",
+        ],
+    );
+    ok(&e, &["unit", "edge", "--ws", "d", "a", "b"]);
+    refused(
+        &e,
+        &["unit", "edge", "--ws", "d", "b", "a"],
+        2,
+        "EDGE_CYCLE",
+    );
+    let r = ok(&e, &["unit", "list", "--ws", "d", "--kind", "finding"]);
+    assert_eq!(r.data()["count"], 1);
+    assert_eq!(r.data()["units"][0]["deliverable"], "none");
+    assert_eq!(r.data()["units"][0]["target_placement"], "remote_loop");
+    ok(&e, &["unit", "deliverable", "--ws", "d", "b", "code"]);
+    refused(
+        &e,
+        &["unit", "state", "--ws", "d", "a", "rejected"],
+        2,
+        "REASON_REQUIRED",
+    );
+    ok(
+        &e,
+        &[
+            "unit",
+            "state",
+            "--ws",
+            "d",
+            "a",
+            "wontfix",
+            "--reason",
+            "not needed",
+        ],
+    );
+    ok(
+        &e,
+        &[
+            "unit",
+            "unedge",
+            "--ws",
+            "d",
+            "a",
+            "b",
+            "--reason",
+            "dropped dependency",
+        ],
+    );
+
+    // human_needed shows up first in `next`, and resolves once.
+    let r = ok(
+        &e,
+        &[
+            "log",
+            "add",
+            "--ws",
+            "d",
+            "--kind",
+            "human_needed",
+            "--body",
+            "tap the key",
+        ],
+    );
+    let seq = r.data()["event"]["seq"].as_i64().unwrap();
+    let r = ok(&e, &["next", "--ws", "d"]);
+    assert_eq!(r.data()["items"][0]["category"], "human_needed");
+    assert_eq!(r.json["next"][0]["argv"][0], "mu3");
+    refused(
+        &e,
+        &[
+            "log",
+            "add",
+            "--ws",
+            "d",
+            "--kind",
+            "human_resolved",
+            "--body",
+            "done",
+        ],
+        2,
+        "HUMAN_RESOLVED_BAD_REF",
+    );
+    ok(
+        &e,
+        &[
+            "log",
+            "add",
+            "--ws",
+            "d",
+            "--kind",
+            "human_resolved",
+            "--body",
+            "done",
+            "--ref-seq",
+            &seq.to_string(),
+        ],
+    );
+    refused(
+        &e,
+        &[
+            "log",
+            "add",
+            "--ws",
+            "d",
+            "--kind",
+            "human_resolved",
+            "--body",
+            "again",
+            "--ref-seq",
+            &seq.to_string(),
+        ],
+        2,
+        "ALREADY_RESOLVED",
+    );
+    let r = ok(
+        &e,
+        &[
+            "log",
+            "list",
+            "--ws",
+            "d",
+            "--kind",
+            "human_needed",
+            "--limit",
+            "5",
+        ],
+    );
+    assert_eq!(r.data()["count"], 1);
+
+    // Only a closed workstream can be archived.
+    refused(&e, &["ws", "archive", "d"], 2, "WORKSTREAM_NOT_CLOSED");
+    ok(
+        &e,
+        &["ws", "close", "d", "--force", "--reason", "test cleanup"],
+    );
+    ok(&e, &["ws", "archive", "d"]);
+    assert_eq!(ok(&e, &["ws", "list"]).data()["count"], 0);
+    assert_eq!(ok(&e, &["ws", "list", "--all"]).data()["count"], 1);
+}
+
+#[test]
+fn run_dispose_unobservable_for_linked_env() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "le", "--repo", s(&repo)]);
+    ok(&e, &["unit", "add", "--ws", "le", "t1", "Remote work"]);
+    // A Linked Env run (remote_loop, no plugin) can be bound/settled but its cleanliness is unobservable.
+    let r = ok(
+        &e,
+        &[
+            "run",
+            "reserve",
+            "--ws",
+            "le",
+            "--unit",
+            "t1",
+            "--wave",
+            "w",
+            "--placement",
+            "remote_loop",
+            "--env-id",
+            "env-1",
+            "--harness",
+            "codex",
+        ],
+    );
+    let id = str_of(&r.data()["run"]["id"]);
+    ok(&e, &["run", "bind", &id, "--external-thread-id", "thr-1"]);
+    // No observable head/base: a done code work run is refused rather than trusted.
+    refused(
+        &e,
+        &["run", "settle", &id, "--status", "done"],
+        2,
+        "DIFF_UNVERIFIED",
+    );
+    ok(
+        &e,
+        &[
+            "run",
+            "settle",
+            &id,
+            "--status",
+            "failed",
+            "--summary",
+            "gave up",
+        ],
+    );
+    // failed arms can be dropped without any cleanliness check.
+    ok(
+        &e,
+        &["run", "dispose", &id, "dropped", "--reason", "failed"],
+    );
+
+    // A settled `done` code work run whose worktree is no longer observable refuses `kept`
+    // with STATUS_UNOBSERVABLE (never silently trusting an unverified checkout).
+    let wt = add_worktree(&e, &repo, "wt-gone", "wt-gone");
+    let r2 = ok(
+        &e,
+        &[
+            "run", "reserve", "--ws", "le", "--unit", "t1", "--wave", "w2",
+        ],
+    );
+    let id2 = str_of(&r2.data()["run"]["id"]);
+    commit_file(&wt, "remote.txt", "done\n");
+    ok(&e, &["run", "bind", &id2, "--worktree", s(&wt)]);
+    ok(
+        &e,
+        &["run", "settle", &id2, "--status", "done", "--summary", "ok"],
+    );
+    fs::remove_dir_all(&wt).unwrap();
+    refused(
+        &e,
+        &["run", "dispose", &id2, "kept", "--reason", "best"],
+        2,
+        "WORKTREE_GONE",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Review-fix regressions (t5)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn late_run_bind_after_commit_never_poisons_base_sha() {
+    let e = env();
+    let repo = init_repo(&e);
+    let main0 = git(&repo, &["rev-parse", "HEAD"]);
+    ok(&e, &["ws", "init", "lb", "--repo", s(&repo)]);
+    ok(&e, &["unit", "add", "--ws", "lb", "t1", "Implement it"]);
+
+    // base_sha is NOT pinned at reserve time (computed from merge-base at bind/settle).
+    let r = ok(&e, &["run", "reserve", "--ws", "lb", "--unit", "t1"]);
+    let run_id = str_of(&r.data()["run"]["id"]);
+    assert!(r.data()["run"]["base_sha"].is_null(), "{}", r.raw);
+
+    // The agent works and commits *before* the run is bound.
+    let wt = add_worktree(&e, &repo, "wt-late", "feat-late");
+    let head = commit_file(&wt, "late.txt", "late\n");
+    let r = ok(&e, &["run", "bind", &run_id, "--worktree", s(&wt)]);
+    assert_eq!(
+        r.data()["run"]["base_sha"],
+        main0.as_str(),
+        "late bind must keep base != head"
+    );
+    assert_eq!(r.data()["run"]["head_sha"], head.as_str());
+
+    let r = ok(&e, &["run", "settle", &run_id, "--status", "done"]);
+    assert_eq!(r.data()["has_non_empty_diff"], true, "{}", r.raw);
+    assert_eq!(r.data()["run"]["base_sha"], main0.as_str());
+
+    // Re-settling the worktree path under a different path is refused.
+    let other = add_worktree(&e, &repo, "wt-other", "feat-other");
+    let r2 = ok(&e, &["run", "reserve", "--ws", "lb", "--unit", "t1"]);
+    let run2 = str_of(&r2.data()["run"]["id"]);
+    ok(&e, &["run", "bind", &run2, "--worktree", s(&wt)]);
+    refused(
+        &e,
+        &[
+            "run",
+            "settle",
+            &run2,
+            "--status",
+            "cancelled",
+            "--worktree",
+            s(&other),
+        ],
+        2,
+        "WORKTREE_MISMATCH",
+    );
+    ok(
+        &e,
+        &[
+            "run",
+            "settle",
+            &run2,
+            "--status",
+            "cancelled",
+            "--worktree",
+            s(&wt),
+        ],
+    );
+}
+
+#[test]
+fn late_bind_without_reserved_base_uses_merge_base_not_head() {
+    let e = env();
+    let repo = init_repo(&e);
+    let main0 = git(&repo, &["rev-parse", "HEAD"]);
+    // No --repo: nothing can be captured at reserve time.
+    ok(&e, &["ws", "init", "nb"]);
+    ok(&e, &["unit", "add", "--ws", "nb", "t1", "Implement it"]);
+    let r = ok(&e, &["run", "reserve", "--ws", "nb", "--unit", "t1"]);
+    assert!(r.data()["run"]["base_sha"].is_null());
+    let run_id = str_of(&r.data()["run"]["id"]);
+
+    let wt = add_worktree(&e, &repo, "wt-nb", "feat-nb");
+    let head = commit_file(&wt, "x.txt", "x\n");
+    let r = ok(&e, &["run", "bind", &run_id, "--worktree", s(&wt)]);
+    assert_eq!(
+        r.data()["run"]["base_sha"],
+        main0.as_str(),
+        "merge-base(target_ref, HEAD), not HEAD"
+    );
+    assert_eq!(r.data()["run"]["head_sha"], head.as_str());
+}
+
+#[test]
+fn target_moving_between_reserve_and_worktree_cannot_land_noop() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "mv", "--repo", s(&repo)]);
+    ok(&e, &["unit", "add", "--ws", "mv", "t1", "Implement it"]);
+
+    let r = ok(&e, &["run", "reserve", "--ws", "mv", "--unit", "t1"]);
+    let run_id = str_of(&r.data()["run"]["id"]);
+
+    // Someone else commits to main before the worktree is created.
+    let main1 = commit_file(&repo, "other.txt", "other\n");
+    let wt = add_worktree(&e, &repo, "wt-noop", "feat-noop");
+
+    // Agent makes zero commits; bind must observe base == head == main1 and settle must refuse EMPTY_DIFF.
+    let b = ok(&e, &["run", "bind", &run_id, "--worktree", s(&wt)]);
+    assert_eq!(b.data()["run"]["base_sha"], main1.as_str());
+    assert_eq!(b.data()["run"]["head_sha"], main1.as_str());
+    refused(
+        &e,
+        &["run", "settle", &run_id, "--status", "done"],
+        2,
+        "EMPTY_DIFF",
+    );
+}
+
+#[test]
+fn done_to_rejected_is_blocked_by_dependent_done() {
+    let e = env();
+    ok(&e, &["ws", "init", "dd"]);
+    ok(
+        &e,
+        &[
+            "unit", "add", "--ws", "dd", "f", "Finding", "--kind", "finding",
+        ],
+    );
+    ok(
+        &e,
+        &["unit", "add", "--ws", "dd", "g", "Goal", "--kind", "goal"],
+    );
+    ok(&e, &["unit", "edge", "--ws", "dd", "f", "g"]);
+    ok(&e, &["unit", "state", "--ws", "dd", "f", "done"]);
+    ok(&e, &["unit", "state", "--ws", "dd", "g", "done"]);
+
+    let r = refused(
+        &e,
+        &[
+            "unit", "state", "--ws", "dd", "f", "rejected", "--reason", "x",
+        ],
+        2,
+        "DEPENDENT_DONE",
+    );
+    assert_eq!(r.json["error"]["details"]["done_dependents"][0], "g");
+    refused(
+        &e,
+        &[
+            "unit", "state", "--ws", "dd", "f", "wontfix", "--reason", "x",
+        ],
+        2,
+        "DEPENDENT_DONE",
+    );
+    assert_eq!(
+        ok(&e, &["unit", "get", "--ws", "dd", "f"]).data()["unit"]["status"],
+        "done"
+    );
+
+    // A dry run on the already-done goal still evaluates the guard.
+    let r = ok(
+        &e,
+        &["unit", "state", "--ws", "dd", "g", "done", "--dry-run"],
+    );
+    assert_eq!(r.data()["would_pass"], true);
+}
+
+#[test]
+fn fail_review_without_subject_sha_still_blocks_close() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "rv", "--repo", s(&repo)]);
+    ok(&e, &["unit", "add", "--ws", "rv", "t1", "Implement it"]);
+    let r = ok(&e, &["run", "reserve", "--ws", "rv", "--unit", "t1"]);
+    let work = str_of(&r.data()["run"]["id"]);
+    let wt = add_worktree(&e, &repo, "wt-rv", "feat-rv");
+    ok(&e, &["run", "bind", &work, "--worktree", s(&wt)]);
+    let head = commit_file(&wt, "f.txt", "f\n");
+    ok(&e, &["run", "settle", &work, "--status", "done"]);
+    git(&repo, &["merge", "--ff-only", "feat-rv"]);
+
+    // No --subject-sha: it defaults to the unit's current run head.
+    let r = ok(
+        &e,
+        &[
+            "run", "reserve", "--ws", "rv", "--unit", "t1", "--kind", "review",
+        ],
+    );
+    assert_eq!(r.data()["run"]["subject_sha"], head.as_str(), "{}", r.raw);
+    let review = str_of(&r.data()["run"]["id"]);
+    ok(
+        &e,
+        &[
+            "run",
+            "settle",
+            &review,
+            "--status",
+            "done",
+            "--verdict",
+            "fail",
+        ],
+    );
+
+    let r = refused(
+        &e,
+        &["unit", "state", "--ws", "rv", "t1", "done"],
+        2,
+        "CLOSE_GUARD",
+    );
+    assert!(
+        r.violation_codes()
+            .contains(&"UNSUPERSEDED_FAIL_VERDICT".to_string()),
+        "{}",
+        r.raw
+    );
+
+    // A refute `confirmed` is the wrong kind to clear a review `fail`; a review `pass` clears it.
+    let r = ok(
+        &e,
+        &[
+            "run", "reserve", "--ws", "rv", "--unit", "t1", "--kind", "refute",
+        ],
+    );
+    let refute = str_of(&r.data()["run"]["id"]);
+    ok(
+        &e,
+        &[
+            "run",
+            "settle",
+            &refute,
+            "--status",
+            "done",
+            "--verdict",
+            "confirmed",
+        ],
+    );
+    refused(
+        &e,
+        &["unit", "state", "--ws", "rv", "t1", "done"],
+        2,
+        "CLOSE_GUARD",
+    );
+    let r = ok(
+        &e,
+        &[
+            "run", "reserve", "--ws", "rv", "--unit", "t1", "--kind", "review",
+        ],
+    );
+    let pass = str_of(&r.data()["run"]["id"]);
+    ok(
+        &e,
+        &[
+            "run",
+            "settle",
+            &pass,
+            "--status",
+            "done",
+            "--verdict",
+            "pass",
+        ],
+    );
+    ok(&e, &["unit", "state", "--ws", "rv", "t1", "done"]);
+}
+
+const WS_PLUGIN_ARMS: &str = r#"  *'"method":"workspace.prepare"'*)
+    exit 3 ;;"#;
+
+#[test]
+fn host_acquire_refused_while_unknown_and_workspace_remove_refused_while_pending() {
+    let e = env();
+    let plug = write_plugin(&e, "flaky", &format!("{FLAKY_ARMS}\n{WS_PLUGIN_ARMS}"));
+    ok(&e, &["plugin", "add", "flaky", "--", s(&plug)]);
+    ok(&e, &["ws", "init", "w"]);
+
+    // A crashed acquire parks the host as `unknown`; acquiring the same name again is refused.
+    refused(
+        &e,
+        &["host", "acquire", "h2", "--plugin", "flaky"],
+        1,
+        "EFFECT_OUTCOME_UNKNOWN",
+    );
+    refused(
+        &e,
+        &["host", "acquire", "h2", "--plugin", "flaky"],
+        2,
+        "HOST_EXISTS",
+    );
+    let r = ok(
+        &e,
+        &[
+            "sql",
+            "SELECT COUNT(*) AS n FROM effects WHERE method = 'host.acquire' AND subject_id = 'h2'",
+        ],
+    );
+    assert_eq!(r.data()["rows"][0]["n"], 1, "no second acquire was spawned");
+
+    // --base-sha must be a full object id.
+    let sha = "a".repeat(40);
+    let r = run_bin(
+        &e,
+        &[
+            "workspace",
+            "prepare",
+            "--ws",
+            "w",
+            "--plugin",
+            "flaky",
+            "--repo",
+            "/srv/repo",
+            "--base-sha",
+            "main",
+        ],
+    );
+    assert_eq!(r.code, 1, "{}", r.raw);
+    assert_eq!(r.err_code(), "INVALID_INPUT");
+
+    // A crashed prepare leaves a `pending` workspace whose path is NOT the source repo.
+    refused(
+        &e,
+        &[
+            "workspace",
+            "prepare",
+            "--ws",
+            "w",
+            "--plugin",
+            "flaky",
+            "--repo",
+            "/srv/repo",
+            "--base-sha",
+            &sha,
+        ],
+        1,
+        "EFFECT_OUTCOME_UNKNOWN",
+    );
+    let r = ok(&e, &["workspace", "list", "--ws", "w"]);
+    let w = &r.data()["workspaces"][0];
+    assert_eq!(w["state"], "pending");
+    assert_eq!(w["path"], "");
+    let wid = str_of(&w["id"]);
+    refused(
+        &e,
+        &["workspace", "remove", &wid],
+        2,
+        "WORKSPACE_NOT_ACTIVE",
+    );
+}
+
+#[test]
+fn dry_run_is_never_cached_in_request_receipts() {
+    let e = env();
+    ok(&e, &["ws", "init", "dr"]);
+    ok(
+        &e,
+        &["unit", "add", "--ws", "dr", "a", "A", "--kind", "finding"],
+    );
+    // (this dry run is refused with exit 2; a refused one must not be cached either)
+    refused(
+        &e,
+        &["--request-id", "dry-1", "ws", "close", "dr", "--dry-run"],
+        2,
+        "CLOSE_GUARD",
+    );
+    let r = run_bin(
+        &e,
+        &[
+            "--request-id",
+            "dry-2",
+            "unit",
+            "state",
+            "--ws",
+            "dr",
+            "a",
+            "done",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(r.code, 0, "{}", r.raw);
+    assert_eq!(r.data()["would_pass"], true);
+    let r = ok(&e, &["sql", "SELECT COUNT(*) AS n FROM request_receipts"]);
+    assert_eq!(
+        r.data()["rows"][0]["n"],
+        0,
+        "dry runs must not be replayed from the receipt cache"
+    );
+}
+
+#[test]
+fn plugin_reconcile_repairs_settled_effects_but_never_clobbers_newer_hosts() {
+    let e = env();
+    let plug = write_plugin(&e, "flaky", FLAKY_ARMS);
+    ok(&e, &["plugin", "add", "flaky", "--", s(&plug)]);
+    let r = refused(
+        &e,
+        &["host", "acquire", "h5", "--plugin", "flaky"],
+        1,
+        "EFFECT_OUTCOME_UNKNOWN",
+    );
+    let eff = str_of(&r.json["error"]["details"]["effect_id"]);
+
+    // The effect was settled as applied earlier (e.g. a crash before the subject was repaired).
+    let db = rusqlite::Connection::open(&e.db).unwrap();
+    db.execute(
+        "UPDATE effects SET status = 'applied', result_json = '{\"host_ref\":\"h-late\",\"meta\":{}}' WHERE effect_id = ?1",
+        [&eff],
+    )
+    .unwrap();
+    let r = ok(&e, &["plugin", "reconcile", &eff]);
+    assert!(
+        r.data()["repaired"].as_str().unwrap().contains("ready"),
+        "{}",
+        r.raw
+    );
+    let hosts = ok(&e, &["host", "list"]);
+    assert_eq!(hosts.data()["hosts"][0]["host_ref"], "h-late");
+
+    // A newer `ready` incarnation with a different ref is not touched by the stale effect.
+    db.execute(
+        "UPDATE hosts SET host_ref = 'h-newer', state = 'ready' WHERE name = 'h5'",
+        [],
+    )
+    .unwrap();
+    let r = ok(&e, &["plugin", "reconcile", &eff]);
+    assert!(r.data()["repaired"].is_null(), "{}", r.raw);
+    let hosts = ok(&e, &["host", "list"]);
+    assert_eq!(hosts.data()["hosts"][0]["host_ref"], "h-newer");
+}
+
+#[test]
+fn guide_returns_cheatsheet_without_db() {
+    let e = env();
+    assert!(!e.db.exists());
+    let r = ok(&e, &["guide"]);
+    let sheet = r.data()["cheatsheet"].as_str().unwrap();
+    assert!(sheet.contains("run reserve --ws <WS>"), "{sheet}");
+    assert!(sheet.contains("plugin add <NAME>"), "{sheet}");
+    assert!(r.data()["commands"].as_array().unwrap().len() >= 40);
+    assert_eq!(r.data()["exit_codes"]["5"], "CLI usage / parse error");
+    assert!(
+        !e.db.exists(),
+        "mu3 guide must not create or open the SQLite DB"
+    );
+    let cmds: Vec<&str> = r.data()["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["command"].as_str().unwrap())
+        .collect();
+    assert!(
+        cmds.contains(&"init") && cmds.contains(&"doctor"),
+        "{cmds:?}"
+    );
+    assert!(
+        sheet.contains("init [--harness <LIST>] [--dry-run]"),
+        "{sheet}"
+    );
+    assert!(sheet.contains("doctor [--deep]"), "{sheet}");
+}
+
+fn home_with(env: &Env, dirs: &[&str]) -> PathBuf {
+    let home = env.root.join("home");
+    for d in dirs {
+        fs::create_dir_all(home.join(d)).unwrap();
+    }
+    fs::create_dir_all(&home).unwrap();
+    home
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn init_installs_embedded_skills_and_prompts_idempotently() {
+    let e = env();
+    let home = home_with(&e, &[".pi/agent", ".claude"]);
+    let init = |args: &[&str]| {
+        let mut a = vec!["init"];
+        a.extend_from_slice(args);
+        let r = run_bin_in(&e, Some(&home), &a);
+        assert_eq!(r.code, 0, "{}", r.raw);
+        r
+    };
+
+    // Dry run: plans everything, writes nothing.
+    let r = init(&["--dry-run"]);
+    // shared (14) + pi prompts (12) + claude skill (14) + claude commands (12)
+    assert_eq!(r.data()["dry_run"], true);
+    assert_eq!(
+        r.data()["would_write"].as_array().unwrap().len(),
+        52,
+        "{}",
+        r.raw
+    );
+    assert_eq!(r.data()["written"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        r.data()["detected_harnesses"],
+        serde_json::json!(["pi", "claude"])
+    );
+    assert!(!home.join(".agents").exists(), "dry run must not write");
+    assert!(!home.join(".claude/skills").exists());
+
+    // Real install.
+    let r = init(&[]);
+    assert_eq!(
+        r.data()["written"].as_array().unwrap().len(),
+        52,
+        "{}",
+        r.raw
+    );
+    assert_eq!(r.data()["updated"].as_array().unwrap().len(), 0);
+    assert_eq!(r.data()["unchanged_count"], 0);
+    assert_eq!(r.data()["harnesses"], serde_json::json!(["pi", "claude"]));
+    assert!(
+        !e.db.exists(),
+        "mu3 init must not create or open the SQLite DB"
+    );
+
+    let skill = fs::read_to_string(env!("CARGO_MANIFEST_DIR").to_string() + "/skills/mu3/SKILL.md")
+        .unwrap();
+    for root in [".agents/skills/mu3", ".claude/skills/mu3"] {
+        assert_eq!(
+            fs::read_to_string(home.join(root).join("SKILL.md")).unwrap(),
+            skill
+        );
+        let recipes = fs::read_dir(home.join(root).join("recipes"))
+            .unwrap()
+            .count();
+        assert_eq!(recipes, 13, "{root}");
+    }
+    for dir in [".pi/agent/prompts", ".claude/commands"] {
+        let n = fs::read_dir(home.join(dir))
+            .unwrap()
+            .filter(|f| {
+                f.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("mu3-")
+            })
+            .count();
+        assert_eq!(n, 12, "{dir}");
+    }
+    // Undetected harnesses are left alone; Pi gets prompts only; no stray temp files or hooks.
+    assert!(
+        !home.join(".codex").exists()
+            && !home.join(".muse").exists()
+            && !home.join(".grok").exists()
+    );
+    assert!(!home.join(".pi/agent/skills").exists());
+    assert!(!home.join(".claude/settings.json").exists());
+
+    // Second run: nothing to do.
+    let r = init(&[]);
+    assert_eq!(
+        r.data()["written"].as_array().unwrap().len(),
+        0,
+        "{}",
+        r.raw
+    );
+    assert_eq!(r.data()["updated"].as_array().unwrap().len(), 0);
+    assert_eq!(r.data()["unchanged_count"], 52);
+
+    // A drifted file is updated (and only that file); --dry-run reports it as would_update.
+    let victim = home.join(".claude/commands/mu3-next.md");
+    fs::write(&victim, "stale").unwrap();
+    let r = init(&["--dry-run"]);
+    assert_eq!(
+        strings(&r.data()["would_update"]),
+        vec![victim.display().to_string()]
+    );
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "stale");
+    let r = init(&[]);
+    assert_eq!(
+        strings(&r.data()["updated"]),
+        vec![victim.display().to_string()]
+    );
+    assert_eq!(r.data()["unchanged_count"], 51);
+
+    // Explicit --harness adds harnesses whose config dir does not exist yet.
+    let r = init(&["--harness", "codex,muse"]);
+    assert_eq!(
+        r.data()["harnesses"],
+        serde_json::json!(["pi", "claude", "codex", "muse"])
+    );
+    assert_eq!(
+        r.data()["written"].as_array().unwrap().len(),
+        14 + 12 + 14,
+        "{}",
+        r.raw
+    );
+    assert!(home.join(".codex/skills/mu3/recipes/brief.md").is_file());
+    assert!(home.join(".codex/prompts/mu3-next.md").is_file());
+    assert!(home.join(".muse/skills/mu3/SKILL.md").is_file());
+    let r = run_bin_in(&e, Some(&home), &["init", "--harness", "vim"]);
+    assert_eq!(r.code, 1, "{}", r.raw);
+    assert!(!e.db.exists());
+}
+
+#[test]
+fn init_without_any_harness_installs_shared_skill_and_hints_all() {
+    let e = env();
+    let home = home_with(&e, &[]);
+    let r = run_bin_in(&e, Some(&home), &["init"]);
+    assert_eq!(r.code, 0, "{}", r.raw);
+    assert_eq!(r.data()["detected_harnesses"], serde_json::json!([]));
+    assert_eq!(r.data()["written"].as_array().unwrap().len(), 14);
+    assert!(home.join(".agents/skills/mu3/SKILL.md").is_file());
+    assert_eq!(
+        r.json["next"][0]["argv"],
+        serde_json::json!(["mu3", "init", "--harness", "all"])
+    );
+}
+
+#[test]
+fn doctor_reports_healthy_and_detects_tampered_plugin_and_missing_skills() {
+    let e = env();
+    let home = home_with(&e, &[]);
+    let doctor = |deep: bool| {
+        let args: &[&str] = if deep {
+            &["doctor", "--deep"]
+        } else {
+            &["doctor"]
+        };
+        let r = run_bin_in(&e, Some(&home), args);
+        assert_eq!(r.code, 0, "{}", r.raw);
+        r
+    };
+    let issue_codes = |r: &Res| -> Vec<String> {
+        r.data()["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["code"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // No skills installed yet.
+    let r = doctor(true);
+    assert_eq!(r.data()["healthy"], false, "{}", r.raw);
+    assert_eq!(issue_codes(&r), vec!["SKILLS_MISSING"]);
+    assert_eq!(r.data()["issues"][0]["check"], "skills");
+    assert_eq!(
+        r.json["next"][0]["argv"],
+        serde_json::json!(["mu3", "init"])
+    );
+    let names: Vec<&str> = r.data()["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "git",
+            "db",
+            "plugins",
+            "effects",
+            "runs",
+            "human_needed",
+            "skills",
+            "mu_conflicts",
+        ]
+    );
+
+    // After init the deep check is clean.
+    assert_eq!(run_bin_in(&e, Some(&home), &["init"]).code, 0);
+    let r = doctor(true);
+    assert_eq!(r.data()["healthy"], true, "{}", r.raw);
+    assert_eq!(r.data()["issues"].as_array().unwrap().len(), 0);
+    assert_eq!(r.json["next"].as_array().unwrap().len(), 0);
+    let db_check = &r.data()["checks"][1];
+    assert_eq!(db_check["detail"]["user_version"], 1);
+    assert_eq!(db_check["detail"]["quick_check"], "ok");
+    assert_eq!(db_check["detail"]["foreign_key_violations"], 0);
+
+    // An outdated SKILL.md is reported too.
+    let skill = home.join(".agents/skills/mu3/SKILL.md");
+    fs::write(&skill, "old").unwrap();
+    assert_eq!(issue_codes(&doctor(false)), vec!["SKILLS_OUTDATED"]);
+    assert_eq!(run_bin_in(&e, Some(&home), &["init"]).code, 0);
+
+    // A registered plugin whose executable is tampered with.
+    let plug = write_plugin(&e, "fake", GOOD_ARMS);
+    ok(&e, &["plugin", "add", "fake", "--", s(&plug)]);
+    let r = doctor(false);
+    assert_eq!(r.data()["healthy"], true, "{}", r.raw);
+    assert_eq!(r.data()["checks"][2]["detail"]["count"], 1);
+
+    let mut f = fs::OpenOptions::new().append(true).open(&plug).unwrap();
+    f.write_all(b"\n# tampered\n").unwrap();
+    drop(f);
+    let r = doctor(false);
+    assert_eq!(r.data()["healthy"], false, "{}", r.raw);
+    assert_eq!(issue_codes(&r), vec!["PLUGIN_DIGEST_CHANGED"]);
+    assert_eq!(r.data()["issues"][0]["details"]["plugin"], "fake");
+    let canonical = fs::canonicalize(&plug).unwrap();
+    let argv: Vec<&str> = r.json["next"][0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        argv,
+        vec!["mu3", "plugin", "add", "fake", "--update", "--", s(&plug)]
+    );
+    assert_eq!(
+        r.data()["issues"][0]["details"]["path"],
+        canonical.display().to_string()
+    );
+
+    // The hint repairs it.
+    ok(&e, &["plugin", "add", "fake", "--update", "--", s(&plug)]);
+    assert_eq!(doctor(true).data()["healthy"], true);
+}
+
+#[test]
+fn doctor_flags_unknown_effects_and_stuck_runs_and_counts_human_needed() {
+    let e = env();
+    let home = home_with(&e, &[]);
+    assert_eq!(run_bin_in(&e, Some(&home), &["init"]).code, 0);
+    let plug = write_plugin(&e, "flaky", FLAKY_ARMS);
+    ok(&e, &["plugin", "add", "flaky", "--", s(&plug)]);
+    // 1. A crashing plugin leaves an `unknown` effect behind.
+    let r = run_bin(
+        &e,
+        &[
+            "--request-id",
+            "rq-acq",
+            "host",
+            "acquire",
+            "h2",
+            "--plugin",
+            "flaky",
+        ],
+    );
+    assert_eq!(r.code, 1, "{}", r.raw);
+
+    // 2. An unresolved human_needed event and a run in `unknown` status.
+    ok(&e, &["ws", "init", "doc-ws"]);
+    ok(&e, &["unit", "add", "--ws", "doc-ws", "u1", "Work"]);
+    ok(
+        &e,
+        &[
+            "log",
+            "add",
+            "--ws",
+            "doc-ws",
+            "--kind",
+            "human_needed",
+            "--body",
+            "approve deploy",
+        ],
+    );
+    let run = ok(&e, &["run", "reserve", "--ws", "doc-ws", "--unit", "u1"]);
+    let rid = str_of(&run.data()["run"]["id"]);
+    ok(&e, &["run", "settle", &rid, "--status", "unknown"]);
+
+    let r = run_bin_in(&e, Some(&home), &["doctor"]);
+    assert_eq!(r.code, 0, "{}", r.raw);
+    assert_eq!(r.data()["healthy"], false, "{}", r.raw);
+    let codes: Vec<&str> = r.data()["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"EFFECTS_UNRESOLVED"), "{}", r.raw);
+    assert!(codes.contains(&"RUNS_UNRESOLVED"), "{}", r.raw);
+    assert_eq!(r.data()["checks"][3]["detail"]["unknown"], 1);
+    assert_eq!(r.data()["checks"][4]["detail"]["unknown"], 1);
+    assert_eq!(r.data()["checks"][5]["detail"]["unresolved"], 1);
+    let argv = r.json["next"][0]["argv"].as_array().unwrap();
+    assert_eq!(
+        &argv[..3],
+        &[
+            serde_json::json!("mu3"),
+            serde_json::json!("plugin"),
+            serde_json::json!("reconcile")
+        ]
+    );
+}
+
+#[test]
+fn doctor_warns_non_destructively_on_mu_hooks_and_ignores_muzzle() {
+    let e = env();
+    let home = home_with(&e, &[".claude", ".pi/agent"]);
+    assert_eq!(run_bin_in(&e, Some(&home), &["init"]).code, 0);
+
+    // Sibling mu-crew packages (muzzle, museum, murmur, mule) must NOT trigger a warning.
+    let claude_path = home.join(".claude/settings.json");
+    let pi_path = home.join(".pi/agent/settings.json");
+    let safe_claude = r#"{"hooks":{"PreToolUse":[{"command":"muzzle hook"}]}}"#;
+    let safe_pi = r#"{"packages":["npm:@mu-crew/museum","npm:@mu-crew/muzzle","npm:@mu-crew/murmur","npm:@mu-crew/mule"]}"#;
+    fs::write(&claude_path, safe_claude).unwrap();
+    fs::write(&pi_path, safe_pi).unwrap();
+    let r = run_bin_in(&e, Some(&home), &["doctor"]);
+    assert_eq!(r.code, 0, "{}", r.raw);
+    assert_eq!(r.data()["healthy"], true, "{}", r.raw);
+    assert_eq!(
+        r.data()["warnings"].as_array().unwrap().len(),
+        0,
+        "{}",
+        r.raw
+    );
+
+    // Terminal `mu` Stop hook + Pi `@mu-crew/mu` produce a non-destructive warning (still healthy).
+    let mu_claude = r#"{"hooks":{"Stop":[{"command":"mu hook stop"}]}}"#;
+    let mu_pi = r#"{"packages":["npm:@mu-crew/mu","npm:@mu-crew/museum"]}"#;
+    fs::write(&claude_path, mu_claude).unwrap();
+    fs::write(&pi_path, mu_pi).unwrap();
+    let r = run_bin_in(&e, Some(&home), &["doctor"]);
+    assert_eq!(r.code, 0, "{}", r.raw);
+    assert_eq!(r.data()["healthy"], true, "{}", r.raw);
+    let warns = r.data()["warnings"].as_array().unwrap();
+    assert_eq!(warns.len(), 1, "{}", r.raw);
+    assert_eq!(warns[0]["code"], "MU_HOOKS_OR_EXTENSION_DETECTED");
+    assert_eq!(warns[0]["details"]["detected"].as_array().unwrap().len(), 2);
+    // Verify non-destructive: files untouched.
+    assert_eq!(fs::read_to_string(&claude_path).unwrap(), mu_claude);
+    assert_eq!(fs::read_to_string(&pi_path).unwrap(), mu_pi);
+}
+
+#[test]
+fn workspace_lifecycle_seam_enforcement_and_host_drain_guard() {
+    let e = env();
+    let repo = init_repo(&e);
+    let base_sha = git(&repo, &["rev-parse", "HEAD"]);
+    ok(&e, &["ws", "init", "rw", "--repo", s(&repo)]);
+    ok(&e, &["unit", "add", "--ws", "rw", "t1", "Remote task"]);
+
+    // Plugin without `workspace` seam is rejected before spawning.
+    let host_only = e.root.join("host-only.sh");
+    fs::write(
+        &host_only,
+        r#"#!/bin/sh
+read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocol":1,"name":"ho","version":"0.1","seams":{"host":{"harnesses":["*"],"idempotent_effects":true}}}}\n' "$id"
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&host_only, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    ok(&e, &["plugin", "add", "ho", "--", s(&host_only)]);
+    refused(
+        &e,
+        &[
+            "workspace",
+            "prepare",
+            "--ws",
+            "rw",
+            "--plugin",
+            "ho",
+            "--repo",
+            "git@example:repo.git",
+            "--base-sha",
+            &base_sha,
+        ],
+        2,
+        "SEAM_NOT_DECLARED",
+    );
+
+    // Full remote workspace prepare -> status -> draining host refusal -> remove.
+    let plug = write_plugin(&e, "good", GOOD_ARMS);
+    ok(&e, &["plugin", "add", "good", "--", s(&plug)]);
+    ok(&e, &["host", "acquire", "h1", "--plugin", "good"]);
+    let ws = ok(
+        &e,
+        &[
+            "workspace",
+            "prepare",
+            "--ws",
+            "rw",
+            "--plugin",
+            "good",
+            "--host",
+            "h1",
+            "--repo",
+            "git@example:repo.git",
+            "--base-sha",
+            &base_sha,
+        ],
+    );
+    let wid = str_of(&ws.data()["workspace"]["id"]);
+    assert_eq!(ws.data()["workspace"]["state"], "active");
+
+    let st = ok(&e, &["workspace", "status", &wid]);
+    assert_eq!(
+        st.data()["observed"]["head_sha"],
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
+    assert_eq!(st.data()["observed"]["dirty"], false);
+
+    // Draining a host refuses new runs.
+    ok(&e, &["host", "drain", "h1"]);
+    refused(
+        &e,
+        &[
+            "run",
+            "reserve",
+            "--ws",
+            "rw",
+            "--unit",
+            "t1",
+            "--host",
+            "h1",
+            "--workspace-id",
+            &wid,
+        ],
+        2,
+        "HOST_NOT_READY",
+    );
+
+    let rm = ok(&e, &["workspace", "remove", &wid]);
+    assert_eq!(rm.data()["workspace"]["state"], "removed");
+}

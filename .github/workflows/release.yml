@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: ci
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            package: mu3-linux-x64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            package: mu3-linux-arm64
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+            package: mu3-darwin-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check release versions
+        run: node scripts/npm-version.js --check "${{ github.ref_name }}"
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Add Rust target
+        run: rustup target add "${{ matrix.target }}"
+      - name: Build binary and reject embedded home or build paths
+        run: python3 scripts/build-release.py "${{ matrix.target }}"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.package }}
+          if-no-files-found: error
+          path: target/${{ matrix.target }}/release/mu3
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    # id-token: trusted publishing to npm and crates.io (OIDC).
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Check release versions
+        run: node scripts/npm-version.js --check "${{ github.ref_name }}"
+      - uses: actions/download-artifact@v5
+        with:
+          path: artifacts
+      - name: Fill platform packages
+        run: |
+          for package in mu3-linux-x64 mu3-linux-arm64 mu3-darwin-arm64; do
+            mkdir -p "npm/$package/bin"
+            install -m 0755 "artifacts/$package/mu3" "npm/$package/bin/"
+          done
+      - run: npm install -g npm@^11.5.1
+      - name: Publish npm packages
+        run: |
+          for package in mu3-linux-x64 mu3-linux-arm64 mu3-darwin-arm64; do
+            npm publish "./npm/$package" --access public
+          done
+          npm publish ./npm/mu3 --access public
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir dist
+          for pair in x86_64-unknown-linux-musl:mu3-linux-x64 aarch64-unknown-linux-musl:mu3-linux-arm64 aarch64-apple-darwin:mu3-darwin-arm64; do
+            target="${pair%%:*}" package="${pair#*:}"
+            chmod +x "artifacts/$package/mu3"
+            tar -C "artifacts/$package" -czf "dist/mu3-$version-$target.tar.gz" mu3
+          done
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --title "mu3 $version" --generate-notes --verify-tag dist/*

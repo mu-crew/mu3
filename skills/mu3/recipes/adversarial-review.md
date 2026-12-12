@@ -1,0 +1,34 @@
+# Adversarial review
+
+Use when a unit's commits must be checked by someone other than their author before they count.
+
+1. **Criteria first**, as a `brief` event on the unit: requirements, risky behaviour
+   needing coverage, files that must not change.
+2. **Pin the subject.** The reviewed commit is the work run's `head_sha`
+   (`mu3 run list --ws <ws> --unit <id> --kind work`). Review verdicts bind to it.
+3. **Reserve a review run, another model family** ([models](models.md)):
+
+   ```bash
+   mu3 run reserve --ws <ws> --unit <id> --kind review --subject-sha <head_sha> \
+     --harness <h> --model <other-family-model>
+   ```
+
+   Delegate with `clientRequestId = run.id`, `role: "review"`, `isolation: "shared"`, a read-only
+   [brief](brief.md): diff range `base_sha..head_sha`, criteria, no author reasoning.
+4. **Reviewer brief:** reproduce claimed failures; report unmet requirements, untested or
+   broken behaviour, scope creep, unsupported evidence — each with `file:line` and a command;
+   `UNVERIFIED` for what it could not check. Findings, not style.
+5. **Settle with a typed verdict** after reading its report:
+   - ACCEPT: `mu3 run settle <rev> --status done --verdict pass --evidence "<command it ran>: <result>"`
+   - REJECT: `--status done --verdict fail --summary "<n> findings: <ids>"`; each finding becomes
+     a unit ([findings](findings.md)).
+6. **Act.** `pass`: land. `fail`: send accepted findings to the original unit's worker as a
+   new run, then a fresh review run (a later `pass` supersedes the `fail`).
+7. **Two `fail` verdicts on one unit end the loop**: split it ([split](split.md)), change the
+   criteria, or `human_needed`.
+
+- A review that ran no command is no verdict: settle `--status failed` and re-run it.
+- Only `UNVERIFIED` items is a report to the human, not a `fail`.
+- An un-superseded `fail`/`refuted` matching a unit's current `work` run `head_sha` blocks
+  `unit state done` (so a `deliverable: none` review-only goal is not deadlocked by its own
+  `fail` review).

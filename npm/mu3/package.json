@@ -1,0 +1,21 @@
+{
+  "name": "@mu-crew/mu3",
+  "version": "0.1.0",
+  "description": "Durable crew-coordination state machine for T3 Code",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mu-crew/mu3.git"
+  },
+  "bin": {
+    "mu3": "bin/mu3"
+  },
+  "files": [
+    "bin/mu3"
+  ],
+  "optionalDependencies": {
+    "@mu-crew/mu3-linux-x64": "0.1.0",
+    "@mu-crew/mu3-linux-arm64": "0.1.0",
+    "@mu-crew/mu3-darwin-arm64": "0.1.0"
+  }
+}

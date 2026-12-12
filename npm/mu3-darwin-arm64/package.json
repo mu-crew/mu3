@@ -1,0 +1,22 @@
+{
+  "name": "@mu-crew/mu3-darwin-arm64",
+  "version": "0.1.0",
+  "description": "mu3 binary for macOS arm64",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mu-crew/mu3.git"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin/mu3"
+  ],
+  "scripts": {
+    "prepublishOnly": "node -e \"const fs=require('fs'); const s=fs.statSync('bin/mu3'); if(!s.isFile()||!s.size||!(s.mode&0o111)){console.error('bin/mu3 missing, empty, or not executable'); process.exit(1)}\""
+  }
+}
