@@ -87,6 +87,94 @@ fn unsafe_plugin(path: &Path, reason: impl Into<String>) -> Mu3Error {
     }
 }
 
+/// True when `canonical` is strictly inside `/nix/store/<entry>...`.
+fn is_nix_store_entry(canonical: &Path) -> bool {
+    let mut comps = canonical.components();
+    matches!(
+        (comps.next(), comps.next(), comps.next(), comps.next()),
+        (
+            Some(std::path::Component::RootDir),
+            Some(std::path::Component::Normal(a)),
+            Some(std::path::Component::Normal(b)),
+            Some(std::path::Component::Normal(_)),
+        ) if a == "nix" && b == "store"
+    )
+}
+
+/// True when `canonical` is `/nix/store` itself.
+fn is_nix_store_root(canonical: &Path) -> bool {
+    let mut comps = canonical.components();
+    matches!(
+        (comps.next(), comps.next(), comps.next(), comps.next()),
+        (
+            Some(std::path::Component::RootDir),
+            Some(std::path::Component::Normal(a)),
+            Some(std::path::Component::Normal(b)),
+            None,
+        ) if a == "nix" && b == "store"
+    )
+}
+
+/// Check ownership and permission bits for the plugin binary itself.
+fn check_file_policy(canonical: &Path, uid: u32, mode: u32, euid: u32) -> Result<()> {
+    if mode & 0o111 == 0 {
+        return Err(unsafe_plugin(canonical, "not executable"));
+    }
+    if mode & 0o022 != 0 {
+        return Err(unsafe_plugin(
+            canonical,
+            format!("group/world-writable (mode {:o})", mode & 0o7777),
+        ));
+    }
+    if uid != euid && uid != 0 {
+        // Multi-user / single-user Nix stores may own immutable store entries
+        // under a dedicated store/build UID; allow them only when strictly
+        // read-only (no write bits for owner, group, or world).
+        if !(is_nix_store_entry(canonical) && mode & 0o222 == 0) {
+            return Err(unsafe_plugin(
+                canonical,
+                format!("owned by uid {uid} (expected {euid} or root)"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check ownership and permission bits for one ancestor directory of the plugin.
+fn check_ancestor_policy(
+    canonical: &Path,
+    dir: &Path,
+    uid: u32,
+    mode: u32,
+    euid: u32,
+) -> Result<()> {
+    let sticky = mode & 0o1000 != 0;
+    if mode & 0o022 != 0 && !sticky {
+        return Err(unsafe_plugin(
+            canonical,
+            format!(
+                "ancestor directory {} is group/world-writable (mode {:o})",
+                dir.display(),
+                mode & 0o7777
+            ),
+        ));
+    }
+    if uid != euid && uid != 0 {
+        let nix_ok = (is_nix_store_entry(dir) && mode & 0o222 == 0)
+            || (is_nix_store_root(dir) && (mode & 0o002 == 0 || sticky));
+        if !nix_ok {
+            return Err(unsafe_plugin(
+                canonical,
+                format!(
+                    "ancestor directory {} is owned by uid {uid} (expected {euid} or root)",
+                    dir.display(),
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Canonicalize `path`, enforce ownership / permission policy on the file and all of its
 /// ancestor directories, and return `(canonical_path, sha256_hex)` of the file contents.
 pub fn verify_plugin_executable(path: &Path) -> Result<(PathBuf, String)> {
@@ -100,51 +188,21 @@ pub fn verify_plugin_executable(path: &Path) -> Result<(PathBuf, String)> {
     if !meta.is_file() {
         return Err(unsafe_plugin(&canonical, "not a regular file"));
     }
-    let mode = meta.permissions().mode();
-    if mode & 0o111 == 0 {
-        return Err(unsafe_plugin(&canonical, "not executable"));
-    }
     // SAFETY: geteuid has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
-    if meta.uid() != euid && meta.uid() != 0 {
-        return Err(unsafe_plugin(
-            &canonical,
-            format!("owned by uid {} (expected {euid} or root)", meta.uid()),
-        ));
-    }
-    if mode & 0o022 != 0 {
-        return Err(unsafe_plugin(
-            &canonical,
-            format!("group/world-writable (mode {:o})", mode & 0o7777),
-        ));
-    }
+    check_file_policy(&canonical, meta.uid(), meta.permissions().mode(), euid)?;
 
     // Walk every ancestor directory up to and including `/`.
     let mut cur = canonical.parent();
     while let Some(dir) = cur {
         let dmeta = fs::metadata(dir)?;
-        if dmeta.uid() != euid && dmeta.uid() != 0 {
-            return Err(unsafe_plugin(
-                &canonical,
-                format!(
-                    "ancestor directory {} is owned by uid {} (expected {euid} or root)",
-                    dir.display(),
-                    dmeta.uid()
-                ),
-            ));
-        }
-        let dmode = dmeta.permissions().mode();
-        let sticky = dmode & 0o1000 != 0;
-        if dmode & 0o022 != 0 && !sticky {
-            return Err(unsafe_plugin(
-                &canonical,
-                format!(
-                    "ancestor directory {} is group/world-writable (mode {:o})",
-                    dir.display(),
-                    dmode & 0o7777
-                ),
-            ));
-        }
+        check_ancestor_policy(
+            &canonical,
+            dir,
+            dmeta.uid(),
+            dmeta.permissions().mode(),
+            euid,
+        )?;
         cur = dir.parent();
     }
 
@@ -1289,4 +1347,57 @@ pub fn workspace_status(
     }
     let v = invoke_rpc(conn, plugin, "workspace.status", p, None)?;
     typed(plugin, "workspace.status", v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nix_store_readonly_file_and_ancestors_allow_store_uid() {
+        let bin = Path::new("/nix/store/abc123-mule-0.8.0/bin/mu3-plugin-mule");
+        let euid = 1000;
+        let nix_uid = 30001;
+
+        // Read-only (0555) Nix store binary owned by a dedicated Nix UID is safe.
+        assert!(check_file_policy(bin, nix_uid, 0o100555, euid).is_ok());
+
+        // Writable (0755) Nix store binary owned by a non-root/non-euid is rejected.
+        assert!(check_file_policy(bin, nix_uid, 0o100755, euid).is_err());
+
+        // Non-Nix binary owned by a third-party UID is rejected even if read-only.
+        let other = Path::new("/opt/other/mu3-plugin-mule");
+        assert!(check_file_policy(other, nix_uid, 0o100555, euid).is_err());
+
+        // Ancestors inside /nix/store/<drv>/... must be read-only when owned by nix_uid.
+        assert!(check_ancestor_policy(
+            bin,
+            Path::new("/nix/store/abc123-mule-0.8.0/bin"),
+            nix_uid,
+            0o040555,
+            euid
+        )
+        .is_ok());
+        assert!(check_ancestor_policy(
+            bin,
+            Path::new("/nix/store/abc123-mule-0.8.0/bin"),
+            nix_uid,
+            0o040755,
+            euid
+        )
+        .is_err());
+
+        // /nix/store itself: 01775 sticky (root or nix_uid) is allowed; 0777 without sticky is rejected.
+        assert!(check_ancestor_policy(bin, Path::new("/nix/store"), 0, 0o041775, euid).is_ok());
+        assert!(
+            check_ancestor_policy(bin, Path::new("/nix/store"), nix_uid, 0o041775, euid).is_ok()
+        );
+        assert!(
+            check_ancestor_policy(bin, Path::new("/nix/store"), nix_uid, 0o040777, euid).is_err()
+        );
+
+        // /nix and / still require root or euid.
+        assert!(check_ancestor_policy(bin, Path::new("/nix"), 0, 0o040755, euid).is_ok());
+        assert!(check_ancestor_policy(bin, Path::new("/nix"), nix_uid, 0o040555, euid).is_err());
+    }
 }
