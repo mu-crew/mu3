@@ -1,5 +1,5 @@
 //! `mu3 doctor`: health report over the toolchain, the database, registered plugins,
-//! in-flight effects/runs, pending human decisions, installed skills, and `mu` conflicts.
+//! in-flight effects/runs, pending human decisions, installed skills, per-harness assets, and `mu` conflicts.
 //!
 //! The report never fails because of a *finding* — findings are listed under `issues` (or
 //! non-blocking `warnings`) with repair hints — so agents can always parse `data.issues`.
@@ -68,6 +68,7 @@ pub fn run(conn: &Connection, deep: bool, home: Option<&Path>) -> Result<Report>
     check_runs(conn, &mut rep)?;
     check_human_needed(conn, &mut rep)?;
     check_skills(home, &mut rep)?;
+    check_harness_assets(home, &mut rep)?;
     check_mu_conflicts(home, &mut rep);
     Ok(rep)
 }
@@ -393,6 +394,93 @@ fn check_skills(home: Option<&Path>, rep: &mut Report) -> Result<()> {
         "skills",
         ok,
         json!({ "dir": dir.display().to_string(), "files": files.len(), "missing": missing.len(), "outdated": outdated.len() }),
+    );
+    Ok(())
+}
+
+/// Per-harness copies from `mu3 init` for every detected harness config dir.
+fn check_harness_assets(home: Option<&Path>, rep: &mut Report) -> Result<()> {
+    let Some(home) = home else {
+        rep.check(
+            "harness_assets",
+            true,
+            json!({ "skipped": "$HOME is not set" }),
+        );
+        return Ok(());
+    };
+    let detected = assets::detect_harnesses(home);
+    let mut harnesses: Vec<Value> = Vec::new();
+    let mut missing_total = 0usize;
+    let mut outdated_total = 0usize;
+    for h in &detected {
+        let files = assets::harness_install_files(home, h);
+        let mut missing = Vec::new();
+        let mut outdated = Vec::new();
+        for f in &files {
+            match assets::classify(&f.path, &f.content)? {
+                FileState::Current => {}
+                FileState::Missing => missing.push(f.path.display().to_string()),
+                FileState::Outdated => outdated.push(f.path.display().to_string()),
+            }
+        }
+        missing_total += missing.len();
+        outdated_total += outdated.len();
+        harnesses.push(json!({
+            "harness": h,
+            "files": files.len(),
+            "missing": missing.len(),
+            "outdated": outdated.len(),
+            "missing_paths": missing,
+            "outdated_paths": outdated,
+        }));
+    }
+    let ok = missing_total == 0 && outdated_total == 0;
+    if !ok {
+        let (code, msg) = if missing_total > 0 && outdated_total == 0 {
+            (
+                "HARNESS_ASSETS_INCOMPLETE",
+                format!(
+                    "{missing_total} harness file(s) missing for detected harness(es): {}",
+                    detected.join(", ")
+                ),
+            )
+        } else if outdated_total > 0 && missing_total == 0 {
+            (
+                "HARNESS_ASSETS_OUTDATED",
+                format!(
+                    "{outdated_total} harness file(s) differ from this binary ({})",
+                    detected.join(", ")
+                ),
+            )
+        } else {
+            (
+                "HARNESS_ASSETS_STALE",
+                format!(
+                    "{missing_total} missing and {outdated_total} outdated harness file(s) ({})",
+                    detected.join(", ")
+                ),
+            )
+        };
+        rep.issue(
+            "harness_assets",
+            code,
+            msg,
+            json!({ "detected": detected, "harnesses": harnesses }),
+        );
+        rep.next.push(NextHint::new(
+            ["mu3", "init"],
+            "Install or refresh harness skill copies and slash prompts",
+        ));
+    }
+    rep.check(
+        "harness_assets",
+        ok,
+        json!({
+            "detected": detected,
+            "harnesses": harnesses,
+            "missing": missing_total,
+            "outdated": outdated_total,
+        }),
     );
     Ok(())
 }

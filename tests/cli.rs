@@ -1915,13 +1915,16 @@ fn init_installs_embedded_skills_and_prompts_idempotently() {
     );
     assert_eq!(
         r.data()["written"].as_array().unwrap().len(),
-        14 + 12 + 14,
+        14 + 12 + 14 + 12,
         "{}",
         r.raw
     );
     assert!(home.join(".codex/skills/mu3/recipes/brief.md").is_file());
     assert!(home.join(".codex/prompts/mu3-next.md").is_file());
     assert!(home.join(".muse/skills/mu3/SKILL.md").is_file());
+    assert!(home.join(".muse/skills/mu3-status/SKILL.md").is_file());
+    let muse_status = fs::read_to_string(home.join(".muse/skills/mu3-status/SKILL.md")).unwrap();
+    assert!(muse_status.contains("disable-model-invocation: true"));
     let r = run_bin_in(&e, Some(&home), &["init", "--harness", "vim"]);
     assert_eq!(r.code, 1, "{}", r.raw);
     assert!(!e.db.exists());
@@ -1990,6 +1993,7 @@ fn doctor_reports_healthy_and_detects_tampered_plugin_and_missing_skills() {
             "runs",
             "human_needed",
             "skills",
+            "harness_assets",
             "mu_conflicts",
         ]
     );
@@ -2010,6 +2014,28 @@ fn doctor_reports_healthy_and_detects_tampered_plugin_and_missing_skills() {
     fs::write(&skill, "old").unwrap();
     assert_eq!(issue_codes(&doctor(false)), vec!["SKILLS_OUTDATED"]);
     assert_eq!(run_bin_in(&e, Some(&home), &["init"]).code, 0);
+
+    // Per-harness assets when a config dir exists without harness-specific init.
+    let e2 = env();
+    let home_claude = home_with(&e2, &[".claude"]);
+    let r = run_bin_in(&e2, Some(&home_claude), &["doctor"]);
+    assert_eq!(r.code, 0, "{}", r.raw);
+    assert_eq!(r.data()["healthy"], false, "{}", r.raw);
+    assert_eq!(
+        issue_codes(&r),
+        vec![
+            "SKILLS_MISSING".to_string(),
+            "HARNESS_ASSETS_INCOMPLETE".to_string()
+        ]
+    );
+    assert_eq!(run_bin_in(&e2, Some(&home_claude), &["init"]).code, 0);
+    let r = run_bin_in(&e2, Some(&home_claude), &["doctor"]);
+    assert_eq!(r.data()["healthy"], true, "{}", r.raw);
+    fs::write(home_claude.join(".claude/commands/mu3-next.md"), "stale").unwrap();
+    assert_eq!(
+        issue_codes(&run_bin_in(&e2, Some(&home_claude), &["doctor"])),
+        vec!["HARNESS_ASSETS_OUTDATED"]
+    );
 
     // A registered plugin whose executable is tampered with.
     let plug = write_plugin(&e, "fake", GOOD_ARMS);

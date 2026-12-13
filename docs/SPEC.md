@@ -136,7 +136,7 @@ All verbs accept `--db <path>` (or `$MU3_DB`); mutations accept `--request-id <i
 - **Events:** `log add` (`brief|note|human_needed|human_resolved|log`), `log list`
 - **Plugins, Hosts, Workspaces, Effects:** `plugin add [--update]|list|rm|reconcile`, `effect resolve`, `host add|acquire|check|drain|release|list`, `workspace prepare|status|remove|list`
 - **Queries:** `next` (priority queue: human-needed → undisposed wave arms → stale/unknown runs → ready to land/close → ready work/findings), `status` (full structured snapshot for visuals), `sql` (read-only)
-- **Setup, Diagnostics & Reference:** `init` (installs embedded Agent Skill + slash prompts), `doctor [--deep]` (checks git, db, plugins, effects, runs, human_needed, skills, `mu_conflicts`), `guide` (live CLI verb/flag reference generated from `clap`)
+- **Setup, Diagnostics & Reference:** `init` (installs embedded Agent Skill + slash prompts), `doctor [--deep]` (checks git, db, plugins, effects, runs, human_needed, skills, harness_assets, `mu_conflicts`), `guide` (live CLI verb/flag reference generated from `clap`)
 
 ---
 

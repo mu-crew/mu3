@@ -1,6 +1,6 @@
 # Slash prompts and recipes
 
-`mu3 init` installs the embedded Agent Skill (`skills/mu3/` into `~/.agents/skills/mu3` and detected harness skill dirs) and all 12 slash prompts (`prompts/mu3-*.md`) for harnesses that support prompt directories (`pi`, `claude`, `codex`; `muse` and `grok` receive the skill only).
+`mu3 init` installs the embedded Agent Skill (`skills/mu3/` into `~/.agents/skills/mu3` and detected harness skill dirs) and all 12 slash prompts (`prompts/mu3-*.md`): native slash files for `pi`, `claude`, and `codex`; on **Grok** and **Muse**, each prompt is also a user-invoked skill (`~/.grok/skills/mu3-<name>/SKILL.md`, `~/.muse/skills/mu3-<name>/SKILL.md`) with `disable-model-invocation`, matching terminal `mu`'s Grok pattern. `mu3 doctor` verifies the shared skill and, for every harness whose config directory exists, those harness-specific copies and prompts.
 
 ## Slash prompts
 

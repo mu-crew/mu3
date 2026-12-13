@@ -141,11 +141,16 @@ pub const HARNESSES: &[&str] = &["pi", "claude", "codex", "muse", "grok"];
 /// Shared Agent Skill dir (relative to `$HOME`); Pi reads skills from here.
 pub const SHARED_SKILL_DIR: &str = ".agents/skills/mu3";
 
+/// How a prompt's argument reads in a user-invoked skill (Grok/Muse have no `$@` substitution).
+const PROMPT_ARGUMENT: &str = "the text the user gave with this skill";
+
 /// Where one harness keeps its config (detection), skill and prompts (all relative to `$HOME`).
 struct Layout {
     config_dir: &'static str,
     skill_dir: Option<&'static str>,
     prompt_dir: Option<&'static str>,
+    /// Per-prompt skills (`<parent>/mu3-foo/SKILL.md`), like terminal `mu` ships for Grok.
+    prompt_skill_parent: Option<&'static str>,
 }
 
 fn layout(harness: &str) -> Option<Layout> {
@@ -154,26 +159,31 @@ fn layout(harness: &str) -> Option<Layout> {
             config_dir: ".pi/agent",
             skill_dir: None,
             prompt_dir: Some(".pi/agent/prompts"),
+            prompt_skill_parent: None,
         },
         "claude" => Layout {
             config_dir: ".claude",
             skill_dir: Some(".claude/skills/mu3"),
             prompt_dir: Some(".claude/commands"),
+            prompt_skill_parent: None,
         },
         "codex" => Layout {
             config_dir: ".codex",
             skill_dir: Some(".codex/skills/mu3"),
             prompt_dir: Some(".codex/prompts"),
+            prompt_skill_parent: None,
         },
         "muse" => Layout {
             config_dir: ".muse",
             skill_dir: Some(".muse/skills/mu3"),
             prompt_dir: None,
+            prompt_skill_parent: Some(".muse/skills"),
         },
         "grok" => Layout {
             config_dir: ".grok",
             skill_dir: Some(".grok/skills/mu3"),
             prompt_dir: None,
+            prompt_skill_parent: Some(".grok/skills"),
         },
         _ => return None,
     })
@@ -233,6 +243,45 @@ pub struct Planned {
     pub content: Cow<'static, str>,
 }
 
+fn expand_prompt_argument_placeholders(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(pos) = rest.find("${@:-") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 5..];
+        if let Some(close) = after.find('}') {
+            let default = &after[..close];
+            out.push_str(PROMPT_ARGUMENT);
+            out.push_str(", else ");
+            out.push_str(default);
+            rest = &after[close + 1..];
+        } else {
+            out.push_str("${@:-");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out.replace("$@", PROMPT_ARGUMENT)
+}
+
+/// One shipped slash prompt as a user-invoked skill (`disable-model-invocation`), for Grok/Muse.
+pub fn render_prompt_as_skill(name: &str, content: &'static str) -> Option<Cow<'static, str>> {
+    let rest = content.strip_prefix("---\n")?;
+    let (front, body) = rest.split_once("\n---\n")?;
+    let description = front.lines().find_map(|line| {
+        let (key, val) = line.split_once(':')?;
+        (key.trim() == "description").then(|| val.trim().trim_matches('"'))
+    })?;
+    if description.is_empty() {
+        return None;
+    }
+    let body = expand_prompt_argument_placeholders(body);
+    let head = format!(
+        "---\nname: {name}\ndescription: \"{description}\"\ndisable-model-invocation: true\n---\n"
+    );
+    Some(Cow::Owned(format!("{head}{body}")))
+}
+
 /// Render a prompt template for a specific harness: Pi uses `$@` / `${@:-default}`,
 /// while Claude Code and Codex expand `$ARGUMENTS`.
 fn render_prompt(harness: &str, content: &'static str) -> Cow<'static, str> {
@@ -270,23 +319,47 @@ pub fn shared_skill_files(home: &Path) -> Vec<Planned> {
         .collect()
 }
 
+/// Skill copies, slash prompts, and prompt-skills for one harness (not `~/.agents/skills/mu3`).
+pub fn harness_install_files(home: &Path, harness: &str) -> Vec<Planned> {
+    let Some(l) = layout(harness) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    if let Some(dir) = l.skill_dir {
+        files.extend(SKILL_FILES.iter().map(|a| Planned {
+            path: home.join(dir).join(a.rel),
+            content: Cow::Borrowed(a.content),
+        }));
+    }
+    if let Some(dir) = l.prompt_dir {
+        files.extend(PROMPT_FILES.iter().map(|a| Planned {
+            path: home.join(dir).join(a.rel),
+            content: render_prompt(harness, a.content),
+        }));
+    }
+    if let Some(parent) = l.prompt_skill_parent {
+        for a in PROMPT_FILES {
+            let skill_name = a.rel.strip_suffix(".md").unwrap_or(a.rel);
+            let content = render_prompt_as_skill(skill_name, a.content).unwrap_or_else(|| {
+                panic!(
+                    "embedded prompt {:?} must have frontmatter description",
+                    a.rel
+                )
+            });
+            files.push(Planned {
+                path: home.join(parent).join(skill_name).join("SKILL.md"),
+                content,
+            });
+        }
+    }
+    files
+}
+
 /// Every file to install: the shared skill dir plus each requested harness's skill/prompts.
 pub fn plan(home: &Path, harnesses: &[&str]) -> Vec<Planned> {
     let mut files = shared_skill_files(home);
     for h in harnesses {
-        let Some(l) = layout(h) else { continue };
-        if let Some(dir) = l.skill_dir {
-            files.extend(SKILL_FILES.iter().map(|a| Planned {
-                path: home.join(dir).join(a.rel),
-                content: Cow::Borrowed(a.content),
-            }));
-        }
-        if let Some(dir) = l.prompt_dir {
-            files.extend(PROMPT_FILES.iter().map(|a| Planned {
-                path: home.join(dir).join(a.rel),
-                content: render_prompt(h, a.content),
-            }));
-        }
+        files.extend(harness_install_files(home, h));
     }
     files
 }
@@ -406,6 +479,13 @@ mod tests {
         );
         let pi = render_prompt("pi", "Goal: $@");
         assert_eq!(pi, "Goal: $@");
+
+        let sample = include_str!("../prompts/mu3-review.md");
+        let skill = render_prompt_as_skill("mu3-review", sample).unwrap();
+        assert!(skill.contains("disable-model-invocation: true"));
+        assert!(skill.contains(&format!(
+            "Target: {PROMPT_ARGUMENT}, else the uncommitted changes in this repo"
+        )));
     }
 
     #[test]
