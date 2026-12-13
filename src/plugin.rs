@@ -101,6 +101,19 @@ fn is_nix_store_entry(canonical: &Path) -> bool {
     )
 }
 
+/// True when `canonical` is `/nix` itself.
+fn is_nix_root(canonical: &Path) -> bool {
+    let mut comps = canonical.components();
+    matches!(
+        (comps.next(), comps.next(), comps.next()),
+        (
+            Some(std::path::Component::RootDir),
+            Some(std::path::Component::Normal(a)),
+            None,
+        ) if a == "nix"
+    )
+}
+
 /// True when `canonical` is `/nix/store` itself.
 fn is_nix_store_root(canonical: &Path) -> bool {
     let mut comps = canonical.components();
@@ -160,8 +173,10 @@ fn check_ancestor_policy(
         ));
     }
     if uid != euid && uid != 0 {
-        let nix_ok = (is_nix_store_entry(dir) && mode & 0o222 == 0)
-            || (is_nix_store_root(dir) && (mode & 0o002 == 0 || sticky));
+        let nix_ok = is_nix_store_entry(canonical)
+            && ((is_nix_store_entry(dir) && mode & 0o222 == 0)
+                || (is_nix_store_root(dir) && (mode & 0o002 == 0 || sticky))
+                || (is_nix_root(dir) && mode & 0o022 == 0));
         if !nix_ok {
             return Err(unsafe_plugin(
                 canonical,
@@ -1396,8 +1411,14 @@ mod tests {
             check_ancestor_policy(bin, Path::new("/nix/store"), nix_uid, 0o040777, euid).is_err()
         );
 
-        // /nix and / still require root or euid.
+        // /nix may be owned by root or a store/overflow uid (e.g. nobody 65534)
+        // when not group/world-writable; group/world-writable /nix is still rejected.
         assert!(check_ancestor_policy(bin, Path::new("/nix"), 0, 0o040755, euid).is_ok());
-        assert!(check_ancestor_policy(bin, Path::new("/nix"), nix_uid, 0o040555, euid).is_err());
+        assert!(check_ancestor_policy(bin, Path::new("/nix"), 65534, 0o040755, euid).is_ok());
+        assert!(check_ancestor_policy(bin, Path::new("/nix"), 65534, 0o040775, euid).is_err());
+
+        // / still requires root or euid.
+        assert!(check_ancestor_policy(bin, Path::new("/"), 0, 0o040755, euid).is_ok());
+        assert!(check_ancestor_policy(bin, Path::new("/"), 65534, 0o040755, euid).is_err());
     }
 }
