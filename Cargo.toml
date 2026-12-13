@@ -39,3 +39,11 @@ uuid = { version = "1.11", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3.14"
+
+# Release binaries are what the release workflow ships. Fat LTO with one
+# codegen unit plus stripped symbols shrink them substantially. `panic = "abort"`
+# is left out on purpose, since it changes behaviour, not just size.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
