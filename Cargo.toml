@@ -1,6 +1,6 @@
 [package]
 name = "mu3"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Durable crew-coordination state machine for T3 Code (100% Rust core, JSON-only CLI, plugin protocol v1)"
@@ -15,6 +15,7 @@ include = [
     "docs/**/*.md",
     "docs/status-dashboard.png",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
 ]
 
