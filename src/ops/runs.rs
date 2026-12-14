@@ -1,0 +1,640 @@
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Runs & waves
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct RunReserve<'a> {
+    pub ws_name: &'a str,
+    pub unit_local_id: Option<&'a str>,
+    pub wave: Option<&'a str>,
+    pub kind: RunKind,
+    pub placement: Placement,
+    pub harness: Harness,
+    pub host_id: Option<i64>,
+    pub env_id: Option<&'a str>,
+    pub workspace_id: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub subject_sha: Option<&'a str>,
+    /// Observed by the caller at reserve time (resolved `target_ref`); never from user flags.
+    pub base_sha: Option<&'a str>,
+}
+
+impl<'a> RunReserve<'a> {
+    pub fn new(ws_name: &'a str, kind: RunKind) -> Self {
+        Self {
+            ws_name,
+            unit_local_id: None,
+            wave: None,
+            kind,
+            placement: Placement::Local,
+            harness: Harness::Pi,
+            host_id: None,
+            env_id: None,
+            workspace_id: None,
+            provider: None,
+            model: None,
+            subject_sha: None,
+            base_sha: None,
+        }
+    }
+}
+
+pub fn run_reserve(conn: &Connection, args: &RunReserve<'_>) -> Result<Run> {
+    let tx = begin(conn)?;
+    let ws = ws_get(&tx, args.ws_name)?;
+    require_ws_open(&ws)?;
+    let unit_id = match args.unit_local_id {
+        Some(l) => {
+            let u = unit_by_local(&tx, ws.id, l)?;
+            require_unit_not_done(&u, "run reserve")?;
+            Some(u.id)
+        }
+        None => None,
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO runs (id, workstream_id, unit_id, wave, workspace_id, kind, placement, harness, host_id, env_id,
+                           provider, model, subject_sha, base_sha, status, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'reserved', ?15)",
+        params![
+            id,
+            ws.id,
+            unit_id,
+            args.wave,
+            args.workspace_id,
+            args.kind.as_str(),
+            args.placement.as_str(),
+            args.harness.as_str(),
+            args.host_id,
+            args.env_id,
+            args.provider,
+            args.model,
+            args.subject_sha,
+            args.base_sha,
+            now_utc()
+        ],
+    )?;
+    let run = require_run(&tx, &id)?;
+    tx.commit()?;
+    Ok(run)
+}
+
+pub fn run_get(conn: &Connection, run_id: &str) -> Result<Run> {
+    require_run(conn, run_id)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunFilter<'a> {
+    pub unit_local_id: Option<&'a str>,
+    pub wave: Option<&'a str>,
+    pub kind: Option<RunKind>,
+    pub status: Option<RunStatus>,
+}
+
+pub fn run_list(conn: &Connection, ws_name: &str, filter: &RunFilter<'_>) -> Result<Vec<Run>> {
+    let ws = ws_get(conn, ws_name)?;
+    let unit_id = match filter.unit_local_id {
+        Some(l) => Some(unit_by_local(conn, ws.id, l)?.id),
+        None => None,
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {RUN_COLS} FROM runs WHERE workstream_id = ?1
+           AND (?2 IS NULL OR unit_id = ?2) AND (?3 IS NULL OR wave = ?3)
+           AND (?4 IS NULL OR kind = ?4) AND (?5 IS NULL OR status = ?5)
+         ORDER BY created_at, rowid"
+    ))?;
+    qall(
+        &mut stmt,
+        params![
+            ws.id,
+            unit_id,
+            filter.wave,
+            filter.kind.map(|k| k.as_str()),
+            filter.status.map(|s| s.as_str())
+        ],
+        run_row,
+    )
+}
+
+/// Loads a run plus its workstream/unit and enforces the shared
+/// "closed workstream / done unit" refusals for run mutations.
+fn load_run_ctx(
+    conn: &Connection,
+    run_id: &str,
+    action: &str,
+) -> Result<(Workstream, Option<Unit>, Run)> {
+    let run = require_run(conn, run_id)?;
+    let ws = ws_by_id(conn, run.workstream_id)?;
+    require_ws_open(&ws)?;
+    let unit = match run.unit_id {
+        Some(uid) => {
+            let u = unit_by_id(conn, uid)?;
+            require_unit_not_done(&u, action)?;
+            Some(u)
+        }
+        None => None,
+    };
+    Ok((ws, unit, run))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunBind<'a> {
+    pub external_run_id: Option<&'a str>,
+    pub external_thread_id: Option<&'a str>,
+    pub session_ref: Option<&'a str>,
+    /// Attached only while the run has no workspace yet (never rebinds).
+    pub workspace_id: Option<&'a str>,
+    pub worktree_path: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    /// Observed by the caller (never taken from user flags). First write wins: a base
+    /// already recorded (e.g. at `run reserve`) is never overwritten by a later bind.
+    pub base_sha: Option<&'a str>,
+    pub head_sha: Option<&'a str>,
+    /// Optional actual harness/provider/model recorded once delegated.
+    pub harness: Option<Harness>,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+}
+
+/// Binds a reserved run to its external identity and marks it `running`.
+/// `None` fields keep their previous value. Allowed from `reserved|running|unknown`.
+pub fn run_bind(conn: &Connection, run_id: &str, bind: &RunBind<'_>) -> Result<Run> {
+    let tx = begin(conn)?;
+    let (_ws, _unit, run) = load_run_ctx(&tx, run_id, "run bind")?;
+    if !matches!(
+        run.status,
+        RunStatus::Reserved | RunStatus::Running | RunStatus::Unknown
+    ) {
+        return Err(refuse(
+            "RUN_NOT_BINDABLE",
+            format!(
+                "run {run_id} is {}; only reserved|running|unknown runs can be bound",
+                run.status
+            ),
+            json!({ "run": run_id, "status": run.status }),
+        ));
+    }
+    let harness_str = bind.harness.as_ref().map(Harness::as_str);
+    tx.execute(
+        "UPDATE runs SET
+           external_run_id = COALESCE(?2, external_run_id),
+           external_thread_id = COALESCE(?3, external_thread_id),
+           session_ref = COALESCE(?4, session_ref),
+           worktree_path = COALESCE(?5, worktree_path),
+           branch = COALESCE(?6, branch),
+           base_sha = COALESCE(base_sha, ?7),
+           head_sha = COALESCE(?8, head_sha),
+           workspace_id = COALESCE(workspace_id, ?9),
+           harness = COALESCE(?10, harness),
+           provider = COALESCE(?11, provider),
+           model = COALESCE(?12, model),
+           status = 'running'
+         WHERE id = ?1",
+        params![
+            run_id,
+            bind.external_run_id,
+            bind.external_thread_id,
+            bind.session_ref,
+            bind.worktree_path,
+            bind.branch,
+            bind.base_sha,
+            bind.head_sha,
+            bind.workspace_id,
+            harness_str,
+            bind.provider,
+            bind.model
+        ],
+    )?;
+    let run = require_run(&tx, run_id)?;
+    tx.commit()?;
+    Ok(run)
+}
+
+#[derive(Debug, Clone)]
+pub struct RunSettle<'a> {
+    /// One of `done|failed|cancelled|unknown`.
+    pub status: RunStatus,
+    pub verdict: Option<Verdict>,
+    pub evidence: Option<&'a str>,
+    pub summary: Option<&'a str>,
+    /// Session/transcript locator (T3 thread id or `.jsonl` path) for `museum`.
+    pub session_ref: Option<&'a str>,
+    /// Observed by the caller at settle time.
+    pub base_sha: Option<&'a str>,
+    pub head_sha: Option<&'a str>,
+    /// Result of the caller's `git diff base..head` non-emptiness check.
+    /// Required (`Some(true)`) when settling a `kind='work'` run as `done` on a
+    /// `deliverable='code'` unit.
+    pub has_non_empty_diff: Option<bool>,
+}
+
+impl<'a> RunSettle<'a> {
+    pub fn new(status: RunStatus) -> Self {
+        Self {
+            status,
+            verdict: None,
+            evidence: None,
+            summary: None,
+            session_ref: None,
+            base_sha: None,
+            head_sha: None,
+            has_non_empty_diff: None,
+        }
+    }
+}
+
+fn verdict_allowed(kind: RunKind, v: Verdict) -> bool {
+    match kind {
+        RunKind::Work | RunKind::Explore => false,
+        RunKind::Review => matches!(v, Verdict::Pass | Verdict::Fail),
+        RunKind::Refute => matches!(
+            v,
+            Verdict::Confirmed | Verdict::Refuted | Verdict::Unverified
+        ),
+    }
+}
+
+pub fn run_settle(conn: &Connection, run_id: &str, s: &RunSettle<'_>) -> Result<Run> {
+    if !matches!(
+        s.status,
+        RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled | RunStatus::Unknown
+    ) {
+        return Err(Mu3Error::InvalidInput(format!(
+            "run settle --status must be done|failed|cancelled|unknown, got '{}'",
+            s.status
+        )));
+    }
+    let tx = begin(conn)?;
+    let (ws, unit, run) = load_run_ctx(&tx, run_id, "run settle")?;
+    if !matches!(
+        run.status,
+        RunStatus::Reserved | RunStatus::Running | RunStatus::Unknown
+    ) {
+        return Err(refuse(
+            "RUN_ALREADY_SETTLED",
+            format!("run {run_id} is already {}", run.status),
+            json!({ "run": run_id, "status": run.status }),
+        ));
+    }
+    if let Some(v) = s.verdict {
+        if !verdict_allowed(run.kind, v) {
+            return Err(refuse(
+                "VERDICT_KIND_MISMATCH",
+                format!("verdict '{v}' is not valid for a {} run", run.kind),
+                json!({ "run": run_id, "kind": run.kind, "verdict": v }),
+            ));
+        }
+        if s.status != RunStatus::Done {
+            return Err(refuse(
+                "VERDICT_REQUIRES_DONE",
+                "a verdict can only be recorded on a run settled as done",
+                json!({ "run": run_id, "status": s.status }),
+            ));
+        }
+    }
+    if s.status == RunStatus::Done && run.kind == RunKind::Work {
+        if let Some(u) = &unit {
+            if u.deliverable == Deliverable::Code {
+                match s.has_non_empty_diff {
+                    Some(true) => {}
+                    Some(false) => {
+                        return Err(refuse(
+                            "EMPTY_DIFF",
+                            format!(
+                                "work run {run_id} on code unit '{}' has an empty base..head diff",
+                                u.local_id
+                            ),
+                            json!({ "run": run_id, "unit": u.local_id }),
+                        ))
+                    }
+                    None => {
+                        return Err(refuse(
+                            "DIFF_UNVERIFIED",
+                            format!(
+                                "settling work run {run_id} as done on code unit '{}' requires the caller's non-empty-diff check",
+                                u.local_id
+                            ),
+                            json!({ "run": run_id, "unit": u.local_id }),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    if s.status == RunStatus::Done && run.kind == RunKind::Work && run.wave.is_none() {
+        if let Some(u) = &unit {
+            // A non-wave work run becomes the unit's `current_run_id`; never silently displace
+            // an arm that was explicitly kept as the winner.
+            let kept: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM runs WHERE unit_id = ?1 AND kind = 'work' AND disposition = 'kept' AND id <> ?2 LIMIT 1",
+                    params![u.id, run_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(k) = kept {
+                return Err(refuse(
+                    "WINNER_EXISTS",
+                    format!(
+                        "unit '{}' already has kept work run {k}; move it to dropped/deferred before settling another work run as done",
+                        u.local_id
+                    ),
+                    json!({ "unit": u.local_id, "winner": k, "run": run_id }),
+                ));
+            }
+        }
+    }
+
+    let terminal = s.status != RunStatus::Unknown;
+    let settle_seq = if terminal {
+        Some(log_event(
+            &tx,
+            ws.id,
+            run.unit_id,
+            Some(run_id),
+            EventKind::Log,
+            "mu3",
+            &format!("run {run_id} settled as {}", s.status),
+            &json!({ "op": "run_settle", "status": s.status, "verdict": s.verdict }),
+            None,
+        )?)
+    } else {
+        None
+    };
+    tx.execute(
+        "UPDATE runs SET status = ?2, verdict = ?3, evidence = COALESCE(?4, evidence), summary = COALESCE(?5, summary),
+           base_sha = COALESCE(?6, base_sha), head_sha = COALESCE(?7, head_sha),
+           settle_seq = COALESCE(?8, settle_seq), finished_at = CASE WHEN ?8 IS NULL THEN finished_at ELSE ?9 END,
+           session_ref = COALESCE(?10, session_ref)
+         WHERE id = ?1",
+        params![
+            run_id,
+            s.status.as_str(),
+            s.verdict.map(|v| v.as_str()),
+            s.evidence,
+            s.summary,
+            s.base_sha,
+            s.head_sha,
+            settle_seq,
+            now_utc(),
+            s.session_ref
+        ],
+    )?;
+    if s.status == RunStatus::Done && run.kind == RunKind::Work && run.wave.is_none() {
+        if let Some(uid) = run.unit_id {
+            tx.execute(
+                "UPDATE units SET current_run_id = ?2, updated_at = ?3 WHERE id = ?1",
+                params![uid, run_id, now_utc()],
+            )?;
+        }
+    }
+    let run = require_run(&tx, run_id)?;
+    tx.commit()?;
+    Ok(run)
+}
+
+/// Most recent non-null `worktree_path` recorded on a local `work` run for `unit_id`
+/// (excluding dropped/deferred arms and unrelated waves) for auto-carrying `--worktree`.
+pub fn unit_latest_worktree(
+    conn: &Connection,
+    unit_id: i64,
+    exclude_run_id: Option<&str>,
+    wave: Option<&str>,
+) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT worktree_path FROM runs
+         WHERE unit_id = ?1
+           AND kind = 'work'
+           AND placement = 'local'
+           AND worktree_path IS NOT NULL
+           AND (disposition IS NULL OR disposition = 'kept')
+           AND (?2 IS NULL OR id <> ?2)
+           AND ((?3 IS NOT NULL AND wave = ?3)
+                OR (?3 IS NULL AND (wave IS NULL OR disposition = 'kept')))
+         ORDER BY rowid DESC LIMIT 1",
+        params![unit_id, exclude_run_id, wave],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Re-observe a settled `work` run after an orchestrator-applied small fix in its worktree.
+/// Keeps `base_sha` immutable, enforces the code-unit non-empty-diff invariant, updates
+/// `head_sha` (and `branch`), and logs an audit event.
+pub fn run_reobserve(
+    conn: &Connection,
+    run_id: &str,
+    head_sha: &str,
+    branch: Option<&str>,
+    has_non_empty_diff: Option<bool>,
+) -> Result<(Run, Option<String>)> {
+    let tx = begin(conn)?;
+    let (ws, unit, run) = load_run_ctx(&tx, run_id, "run reobserve")?;
+    if run.kind != RunKind::Work {
+        return Err(refuse(
+            "REOBSERVE_NOT_WORK",
+            format!(
+                "only work runs can be reobserved (run {run_id} is {})",
+                run.kind
+            ),
+            json!({ "run": run_id, "kind": run.kind }),
+        ));
+    }
+    if run.status != RunStatus::Done {
+        return Err(refuse(
+            "RUN_NOT_DONE",
+            format!(
+                "only settled done work runs can be reobserved (run {run_id} is {})",
+                run.status
+            ),
+            json!({ "run": run_id, "status": run.status }),
+        ));
+    }
+    if let Some(u) = &unit {
+        if u.deliverable == Deliverable::Code {
+            match has_non_empty_diff {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(refuse(
+                        "EMPTY_DIFF",
+                        format!(
+                            "reobserving work run {run_id} on code unit '{}' would leave an empty diff against base_sha",
+                            u.local_id
+                        ),
+                        json!({
+                            "run": run_id,
+                            "unit": u.local_id,
+                            "base_sha": run.base_sha,
+                            "head_sha": head_sha,
+                        }),
+                    ));
+                }
+                None => {
+                    return Err(refuse(
+                        "DIFF_UNVERIFIED",
+                        format!(
+                            "reobserving work run {run_id} on code unit '{}' requires a non-empty-diff check",
+                            u.local_id
+                        ),
+                        json!({ "run": run_id, "unit": u.local_id }),
+                    ));
+                }
+            }
+        }
+    }
+    let prev = run.head_sha.clone();
+    tx.execute(
+        "UPDATE runs SET head_sha = ?2, branch = COALESCE(?3, branch)
+         WHERE id = ?1",
+        params![run_id, head_sha, branch],
+    )?;
+    log_event(
+        &tx,
+        ws.id,
+        run.unit_id,
+        Some(run_id),
+        EventKind::Log,
+        "mu3",
+        &format!(
+            "run {run_id} reobserved head_sha {} -> {head_sha}",
+            prev.as_deref().unwrap_or("<none>")
+        ),
+        &json!({ "op": "run_reobserve", "previous_head_sha": prev, "head_sha": head_sha }),
+        None,
+    )?;
+    let updated = require_run(&tx, run_id)?;
+    tx.commit()?;
+    Ok((updated, prev))
+}
+
+/// Records a disposition for a `work|explore` run.
+///
+/// Callers run any worktree-cleanliness checks (`WORKTREE_GONE`,
+/// `STATUS_UNOBSERVABLE`, dirty/untracked) *before* calling this.
+pub fn run_dispose(
+    conn: &Connection,
+    run_id: &str,
+    disposition: Disposition,
+    reason: &str,
+    redispose: bool,
+) -> Result<Run> {
+    let reason = need_reason(Some(reason), "run dispose")?;
+    let tx = begin(conn)?;
+    let (ws, unit, run) = load_run_ctx(&tx, run_id, "run dispose")?;
+    if !matches!(run.kind, RunKind::Work | RunKind::Explore) {
+        return Err(refuse(
+            "DISPOSITION_NOT_APPLICABLE",
+            format!(
+                "{} runs do not take dispositions (only work|explore)",
+                run.kind
+            ),
+            json!({ "run": run_id, "kind": run.kind }),
+        ));
+    }
+    match disposition {
+        Disposition::Kept if run.status != RunStatus::Done => {
+            return Err(refuse(
+                "DISPOSITION_STATUS",
+                format!(
+                    "'kept' requires status=done, run {run_id} is {}",
+                    run.status
+                ),
+                json!({ "run": run_id, "status": run.status }),
+            ))
+        }
+        Disposition::Dropped | Disposition::Deferred
+            if !matches!(
+                run.status,
+                RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled
+            ) =>
+        {
+            return Err(refuse(
+                "DISPOSITION_STATUS",
+                format!(
+                    "'{disposition}' requires status done|failed|cancelled, run {run_id} is {}",
+                    run.status
+                ),
+                json!({ "run": run_id, "status": run.status }),
+            ))
+        }
+        _ => {}
+    }
+    if let Some(prev) = run.disposition {
+        if !redispose {
+            return Err(refuse(
+                "ALREADY_DISPOSED",
+                format!(
+                    "run {run_id} already has disposition '{prev}'; pass --redispose to change it"
+                ),
+                json!({ "run": run_id, "disposition": prev }),
+            ));
+        }
+    }
+
+    if run.kind == RunKind::Work {
+        if let Some(u) = &unit {
+            match disposition {
+                Disposition::Kept => {
+                    let winner: Option<String> = tx
+                        .query_row(
+                            "SELECT id FROM runs WHERE unit_id = ?1 AND kind = 'work' AND disposition = 'kept' AND id <> ?2 LIMIT 1",
+                            params![u.id, run_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(w) = winner {
+                        return Err(refuse(
+                            "WINNER_EXISTS",
+                            format!(
+                                "unit '{}' already has kept work run {w}; move it to dropped/deferred first",
+                                u.local_id
+                            ),
+                            json!({ "unit": u.local_id, "winner": w }),
+                        ));
+                    }
+                    tx.execute(
+                        "UPDATE units SET current_run_id = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![u.id, run_id, now_utc()],
+                    )?;
+                }
+                Disposition::Dropped | Disposition::Deferred => {
+                    if u.current_run_id.as_deref() == Some(run_id) {
+                        tx.execute(
+                            "UPDATE units SET current_run_id = NULL, updated_at = ?2 WHERE id = ?1",
+                            params![u.id, now_utc()],
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    tx.execute(
+        "UPDATE runs SET disposition = ?2, disposition_reason = ?3 WHERE id = ?1",
+        params![run_id, disposition.as_str(), reason],
+    )?;
+    log_mutation(
+        &tx,
+        ws.id,
+        run.unit_id,
+        Some(run_id),
+        &format!(
+            "run {run_id} disposition {} -> {disposition}: {reason}",
+            run.disposition.map(|d| d.as_str()).unwrap_or("none")
+        ),
+        json!({
+            "op": "run_dispose",
+            "from": run.disposition,
+            "to": disposition,
+            "reason": reason,
+            "redispose": redispose,
+        }),
+    )?;
+    let run = require_run(&tx, run_id)?;
+    tx.commit()?;
+    Ok(run)
+}

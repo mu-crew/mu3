@@ -1,0 +1,231 @@
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Hosts & workspaces (plugin-backed records; plugin calls are made by the CLI layer)
+// ---------------------------------------------------------------------------
+
+pub fn host_get(conn: &Connection, name: &str) -> Result<HostRecord> {
+    conn.query_row(
+        &format!("SELECT {HOST_COLS} FROM hosts WHERE name = ?1"),
+        [name],
+        host_row,
+    )
+    .optional()?
+    .ok_or_else(|| Mu3Error::NotFound(format!("host '{name}' not found")))
+}
+
+pub fn host_get_by_id(conn: &Connection, id: i64) -> Result<HostRecord> {
+    conn.query_row(
+        &format!("SELECT {HOST_COLS} FROM hosts WHERE id = ?1"),
+        [id],
+        host_row,
+    )
+    .optional()?
+    .ok_or_else(|| Mu3Error::NotFound(format!("host id {id} not found")))
+}
+
+pub fn host_list(conn: &Connection) -> Result<Vec<HostRecord>> {
+    let mut stmt = conn.prepare(&format!("SELECT {HOST_COLS} FROM hosts ORDER BY id"))?;
+    qall(&mut stmt, [], host_row)
+}
+
+/// Reserves (write-ahead) a `pending` host row before `host.acquire`. Only a `released` host
+/// of the same name is recycled; any other state (`pending|unknown|ready|draining|degraded`)
+/// is refused, as is a name with an unresolved (`pending|unknown`) host effect: recycling
+/// then could orphan or double-acquire a machine.
+pub fn host_upsert_pending(
+    conn: &Connection,
+    name: &str,
+    plugin_name: &str,
+    host_ref: Option<&str>,
+    repo: Option<&str>,
+    meta: &Value,
+) -> Result<HostRecord> {
+    if name.trim().is_empty() {
+        return Err(Mu3Error::InvalidInput("host name must not be empty".into()));
+    }
+    let tx = begin(conn)?;
+    let now = now_utc();
+    let meta_s = serde_json::to_string(meta)?;
+    let existing: Option<(i64, String)> = tx
+        .query_row("SELECT id, state FROM hosts WHERE name = ?1", [name], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    if let Some((_, state)) = &existing {
+        if matches!(
+            state.as_str(),
+            "pending" | "unknown" | "ready" | "draining" | "degraded"
+        ) {
+            return Err(refuse(
+                "HOST_EXISTS",
+                format!("host '{name}' already exists in state {state}"),
+                json!({ "host": name, "state": state }),
+            ));
+        }
+    }
+    let unresolved: Option<(String, String)> = tx
+        .query_row(
+            "SELECT effect_id, status FROM effects
+             WHERE subject_kind = 'host' AND subject_id = ?1 AND status IN ('pending','unknown')
+             ORDER BY created_at LIMIT 1",
+            [name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((effect_id, status)) = unresolved {
+        return Err(refuse(
+            "HOST_EFFECT_UNRESOLVED",
+            format!("host '{name}' has an unresolved ({status}) effect {effect_id}; reconcile or resolve it first"),
+            json!({ "host": name, "effect_id": effect_id, "status": status }),
+        ));
+    }
+    let id = match existing {
+        Some((id, _)) => {
+            tx.execute(
+                "UPDATE hosts SET plugin_name = ?2, host_ref = ?3, repo = ?4, state = 'pending', meta_json = ?5, updated_at = ?6 WHERE id = ?1",
+                params![id, plugin_name, host_ref.unwrap_or(""), repo, meta_s, now],
+            )?;
+            id
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO hosts (name, plugin_name, host_ref, repo, state, meta_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?6)",
+                params![name, plugin_name, host_ref.unwrap_or(""), repo, meta_s, now],
+            )?;
+            tx.last_insert_rowid()
+        }
+    };
+    let rec = host_get_by_id(&tx, id)?;
+    tx.commit()?;
+    Ok(rec)
+}
+
+pub fn host_mark_state(
+    conn: &Connection,
+    name: &str,
+    state: HostState,
+    host_ref: Option<&str>,
+    meta: Option<&Value>,
+) -> Result<HostRecord> {
+    let tx = begin(conn)?;
+    let host = host_get(&tx, name)?;
+    let meta_s = match meta {
+        Some(m) => Some(serde_json::to_string(m)?),
+        None => None,
+    };
+    tx.execute(
+        "UPDATE hosts SET state = ?2, host_ref = COALESCE(?3, host_ref), meta_json = COALESCE(?4, meta_json), updated_at = ?5 WHERE id = ?1",
+        params![host.id, state.as_str(), host_ref, meta_s, now_utc()],
+    )?;
+    let rec = host_get_by_id(&tx, host.id)?;
+    tx.commit()?;
+    Ok(rec)
+}
+
+pub fn workspace_get(conn: &Connection, id: &str) -> Result<WorkspaceRecord> {
+    conn.query_row(
+        &format!("SELECT {WSP_COLS} FROM workspaces WHERE id = ?1"),
+        [id],
+        wsp_row,
+    )
+    .optional()?
+    .ok_or_else(|| Mu3Error::NotFound(format!("workspace '{id}' not found")))
+}
+
+pub fn workspace_list(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<WorkspaceRecord>> {
+    let ws_id = match ws_name {
+        Some(n) => Some(ws_get(conn, n)?.id),
+        None => None,
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {WSP_COLS} FROM workspaces WHERE (?1 IS NULL OR workstream_id = ?1) ORDER BY created_at, rowid"
+    ))?;
+    qall(&mut stmt, [ws_id], wsp_row)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceInput<'a> {
+    /// Caller-chosen id (e.g. the effect id); a UUID is minted when `None`.
+    pub id: Option<&'a str>,
+    pub host_id: Option<i64>,
+    pub plugin_name: Option<&'a str>,
+    pub path: &'a str,
+    pub branch: Option<&'a str>,
+    pub base_sha: Option<&'a str>,
+}
+
+/// Reserves (write-ahead) a `pending` workspace row before `workspace.prepare`.
+pub fn workspace_upsert_pending(
+    conn: &Connection,
+    ws_name: &str,
+    input: &WorkspaceInput<'_>,
+) -> Result<WorkspaceRecord> {
+    let tx = begin(conn)?;
+    let ws = ws_get(&tx, ws_name)?;
+    require_ws_open(&ws)?;
+    let id = input
+        .id
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let now = now_utc();
+    let existing: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT state, workstream_id FROM workspaces WHERE id = ?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match existing {
+        Some((state, wid)) => {
+            if state != "pending" || wid != ws.id {
+                return Err(refuse(
+                    "WORKSPACE_EXISTS",
+                    format!("workspace '{id}' already exists in state {state}"),
+                    json!({ "workspace": id, "state": state }),
+                ));
+            }
+            tx.execute(
+                "UPDATE workspaces SET host_id = ?2, plugin_name = ?3, path = ?4, branch = ?5, base_sha = ?6, updated_at = ?7 WHERE id = ?1",
+                params![id, input.host_id, input.plugin_name, input.path, input.branch, input.base_sha, now],
+            )?;
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO workspaces (id, workstream_id, host_id, plugin_name, path, branch, base_sha, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?8)",
+                params![id, ws.id, input.host_id, input.plugin_name, input.path, input.branch, input.base_sha, now],
+            )?;
+        }
+    }
+    let rec = workspace_get(&tx, &id)?;
+    tx.commit()?;
+    Ok(rec)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceUpdate<'a> {
+    pub path: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub base_sha: Option<&'a str>,
+    pub head_sha: Option<&'a str>,
+}
+
+pub fn workspace_mark_state(
+    conn: &Connection,
+    id: &str,
+    state: WorkspaceState,
+    update: &WorkspaceUpdate<'_>,
+) -> Result<WorkspaceRecord> {
+    let tx = begin(conn)?;
+    workspace_get(&tx, id)?;
+    tx.execute(
+        "UPDATE workspaces SET state = ?2, path = COALESCE(?3, path), branch = COALESCE(?4, branch),
+           base_sha = COALESCE(?5, base_sha), head_sha = COALESCE(?6, head_sha), updated_at = ?7 WHERE id = ?1",
+        params![id, state.as_str(), update.path, update.branch, update.base_sha, update.head_sha, now_utc()],
+    )?;
+    let rec = workspace_get(&tx, id)?;
+    tx.commit()?;
+    Ok(rec)
+}
