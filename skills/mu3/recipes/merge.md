@@ -11,12 +11,17 @@ Cherry-pick / merge new commits as units settle `done`. Gate one pinned batch
 ([test-health](test-health.md)), push the verified tree, then prove it:
 
 ```bash
-mu3 land check --ws <ws> <unit>      # data.check.rung: landed | attested | patch | unverified
-mu3 land record --ws <ws> <unit>     # plain fast-forward / merge: records the live rung
-# squash, rebase or cherry-pick: attest the landed commit
+mu3 land check --ws <ws> <unit>                  # data.check.rung: landed | attested | patch | unverified
+mu3 land check --ws <ws> <unit> --record --close # one-shot: verify solid + record + Close Guard done
+# squash, rebase or cherry-pick: attest the landed commit, then close
 mu3 land record --ws <ws> <unit> --landed-sha <sha-on-target> --landed-base-sha <its-parent-before-merge>
 mu3 unit state --ws <ws> <unit> done
 ```
+
+- **Local-first landing before push approval:** `ws init` defaults `target_ref` to
+  `refs/remotes/origin/<base>` when `origin` exists, which blocks `land check` until you push.
+  When pushing requires human approval, pass `--target-ref refs/heads/main` at `ws init` so you
+  can verify and close units locally, then push after human confirmation.
 
 - **Rungs.** `landed` (source commit is an ancestor of `target_ref`) and `attested`
   (patch-id of `base..source` equals `landed_base..landed`) are **solid** and satisfy the Close

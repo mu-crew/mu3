@@ -12,7 +12,7 @@ unit blocking the goal, refute each with a `--kind refute` run settled with a
 typed `--verdict confirmed|refuted|unverified` + `--evidence`, close confirmed
 review-only findings as `wontfix --reason "confirmed; review-only, no fix in
 scope"` (or `rejected` if disproved), and report only `confirmed` findings from
-`mu3 status` (disposition applies only to `work`/`explore` runs, not
+`mu3 status --ws <ws> --section runs` (disposition applies only to `work`/`explore` runs, not
 `review`/`refute`).
 
 Target: ${@:-the uncommitted changes in this repo}

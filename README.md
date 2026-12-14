@@ -6,7 +6,7 @@
   <img src="docs/status-dashboard.png" alt="mu3 inline workstream status dashboard in T3 Code" width="728" />
 </p>
 
-T3 Code owns threads, `delegate_task`, worktrees, Linked Environments, and approvals. **`mu3`** adds the durable coordination layer underneath: a unit DAG, cross-family review gates, wave/tournament dispositions, git-verified 4-rung landing proof, a default-on Close Guard, and inline status boards.
+T3 Code owns threads, `delegate_task`, primary worktrees, Linked Environments, and approvals. **`mu3`** adds the durable coordination layer underneath: a unit DAG, cross-family review gates, wave/tournament dispositions, git-verified 4-rung landing proof, a default-on Close Guard, managed fallback worktrees (`mu3 wt`) for nested/external repos, and progressive-disclosure status data for inline boards.
 
 ## Install
 

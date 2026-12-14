@@ -55,4 +55,7 @@ via `link.fetch` (lands only in `refs/mu3/<run_id>`, verified against `runs.head
 - `host drain` before `host release`; `host release` mutates remote state, so pass `--request-id`.
 - Heavy gates on remote hosts still queue through `muzzle` there ([test-health](test-health.md)).
 - `session_ref` (T3 thread id or `.jsonl` path) is what `museum` indexes; always set it.
+- **Provider locality:** when orchestrating in a remote-worktree/`mule` thread, keep cross-family
+  delegates on the same remote provider instance (e.g. `pi_pi_linuxpc`) so they share the remote
+  repo and auth ([models](models.md)).
 - Failed/`unknown` plugin effect: [recovery](recovery.md), never a blind re-run.

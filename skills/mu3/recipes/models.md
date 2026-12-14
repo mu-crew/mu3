@@ -16,6 +16,13 @@ thread's ceiling) or fall back to another available family for unrequested cross
 (settle the failed run `failed` and reserve a fresh run). Only stop and report when the *user
 explicitly requested* a specific provider that is unavailable.
 
+**Remote provider locality (`mule` / remote-worktree).** When the parent thread runs against a
+remote workspace via a host-scoped provider instance (e.g. `pi_pi_linuxpc` / `"Pi [linuxpc]"`),
+`orchestrator_capabilities` still lists local providers (`codex`, `claudeAgent`, `pi`) that do
+**not** share the remote filesystem or remote CLI auth (`gh`, SSH keys). Pick cross-family models
+from the **same remote provider instance** unless you are using `remote_workspace` placement with
+a plugin.
+
 **Latest version only.** Take the highest version of any model in the catalogue, default-context
 id per tier; never an older generation. If a tier is missing, step to that family's next tier
 instead (family = lab, e.g. Anthropic, OpenAI, Google, xAI). Avoid `-preview`/`-exp` unless

@@ -22,8 +22,13 @@ Use when a unit's commits must be checked by someone other than their author bef
    - ACCEPT: `mu3 run settle <rev> --status done --verdict pass --evidence "<command it ran>: <result>"`
    - REJECT: `--status done --verdict fail --summary "<n> findings: <ids>"`; each finding becomes
      a unit ([findings](findings.md)).
-6. **Act.** `pass`: land. `fail`: send accepted findings to the original unit's worker as a
-   new run, then a fresh review run (a later `pass` supersedes the `fail`).
+6. **Act.** `pass`: land. `fail`:
+   - **Non-trivial fix:** reserve a follow-up `work` run on the same unit (`run bind` inherits
+     the existing worktree automatically), then reserve a fresh review run against the new `head_sha`
+     (a later `pass` supersedes the `fail`).
+   - **Small fix applied directly by the orchestrator:** commit/amend in the unit's worktree and
+     run `mu3 run reobserve <work_run_id>` to advance `head_sha` cleanly (preserving `base_sha`
+     and logging an audit event), then reserve a fresh review run against the new `head_sha`.
 7. **Two `fail` verdicts on one unit end the loop**: split it ([split](split.md)), change the
    criteria, or `human_needed`.
 

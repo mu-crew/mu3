@@ -19,11 +19,13 @@ link the T3 thread instead (`runs.external_thread_id`).
   review sets stage choices client-side and offer a **Copy reply** button
   (`navigator.clipboard.writeText(reply)`; also show the text in a `<pre>` as a fallback).
 
-## Data (read-only; one call each)
+## Data (progressive disclosure — fetch only the chunks you draw)
 
 | Need | Command |
 |---|---|
-| everything for one workstream | `mu3 status --ws <ws>` → `workstream, units[{local_id,kind,status,deliverable,blockers,current_run_id,latest_landing}], edges[{blocker,blocked}], runs, open_waves, human_needed, latest_landings, next_items` |
+| compact overview + drilldown hints | `mu3 status --ws <ws>` → `workstream, counts, units[{local_id,title,kind,deliverable,status,blockers,latest_work,latest_review,latest_landing}], sections` + `next` hints to non-empty slices |
+| targeted status chunk(s) | `mu3 status --ws <ws> --section <summary\|units\|dag\|runs\|waves\|human\|next\|all>` (repeatable; e.g. `--section dag` for a DAG visual, `--section runs` for timelines) |
+| review / model / landing metrics | `mu3 ws stats <ws>` → `units, runs, reviews{total,pass,fail,first_pass_rate,avg_rounds_per_unit,rounds_by_unit}, landings, models` |
 | all workstreams | `mu3 ws list` (add `--all` for archived), then `mu3 status --ws <w>` per live one |
 | attention queue | `mu3 next [--ws <ws>]` → `items[{category,priority,workstream,unit,run_id,summary,hint}]` |
 | landing proof | `mu3 land check --ws <ws> <unit>` → `check.rung, solid, source_sha, base_sha, target_ref, last_recorded` |
@@ -31,9 +33,13 @@ link the T3 thread instead (`runs.external_thread_id`).
 | events | `mu3 log list --ws <ws> --limit 50` |
 | anything else | `mu3 sql "<SELECT>" --all` (row cap 500 → 10,000) |
 
-Embed the JSON as a literal `const DATA = {...}` (trim fields you don't draw).
+Start with `mu3 status --ws <ws>` (and `mu3 ws stats <ws>` for KPI/ROI panels), then follow its
+`next` hints to pull only the `--section` chunks your layout needs. Embed the JSON as a literal
+`const DATA = {...}` (trim fields you don't draw).
 
 ## status
+
+Data: `mu3 status --ws <ws>` for KPIs + compact units, plus `mu3 status --ws <ws> --section dag --section runs` when drawing the DAG and active runs strip (and `mu3 ws stats <ws>` for review/model metrics).
 
 Four panels: (1) KPI strip (units by status, runs in flight, human-needed) + stacked status bar;
 tab toggle to the event log. (2) Left-to-right SVG DAG; click a node to highlight its chain and

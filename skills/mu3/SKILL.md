@@ -42,22 +42,23 @@ human_needed --body "<reason>"`, then stop. A status summary is a `mu3 log add
 
 ## Reserve → Delegate → Settle
 
-1. `mu3 run reserve --ws <ws> --unit <id> --harness <h> --model <m>` → `run.id` (UUID).
+1. `mu3 run reserve --ws <ws> --unit <id> --harness <h> --model <m>` → `data.run.id` (UUID).
 2. Always dispatch via T3 Code's `delegate_task` (never native `Agent`, `spawn_agent`, or
-   `mu_delegate`) with `clientRequestId = run.id`, `role` (`"implementation"` for code work,
+   `mu_delegate`) with `clientRequestId = data.run.id`, `role` (`"implementation"` for code work,
    `"review"` for reviews/refutes, `"research"` for read-only exploration — never `"work"`),
    `isolation: "worktree"` for code-editing runs or `isolation: "shared"` for read-only
    `review`/`refute`/read-only `explore` runs, a self-contained [brief](recipes/brief.md), and
    `target` from `orchestrator_capabilities` with `options` as an object
    (`{"effort":"medium"}` or `{"reasoningEffort":"high"}`, [models](recipes/models.md)).
 3. `mu3 run bind <run.id> --external-thread-id <thread> --session-ref <thread>` (add
-   `--worktree <path>` for code runs so mu3 observes `base_sha`/`head_sha`; pass `--provider`
-   / `--model` if the actual delegated model differs from `reserve`).
+   `--worktree <path>` for code runs so mu3 observes `base_sha`/`head_sha` — follow-up `work`
+   runs on the same unit or units created with `mu3 wt add` inherit `--worktree` automatically;
+   pass `--provider` / `--model` if the actual delegated model differs from `reserve`).
 4. On wake: read the result, **re-run the child's evidence yourself**, then
    `mu3 run settle <run.id> --status done|failed|cancelled --summary "<…>" --evidence "<cmd>: <result>"`.
 5. Reserved but never started: `mu3 run settle <run.id> --status cancelled`.
 
-Only a `done` unit whose landing is solid ships: `mu3 land check` → `mu3 unit state done`
+Only a `done` unit whose landing is solid ships: `mu3 land check --ws <ws> <unit> --record --close`
 (Close Guard is on by default; `--force --reason` is a human-level override).
 
 ## Rules
@@ -73,10 +74,11 @@ Only a `done` unit whose landing is solid ships: `mu3 land check` → `mu3 unit 
   plugin call, `plugin reconcile` its effect ([recovery](recipes/recovery.md)).
 - **Stop rule on the goal first** (`ws init --stop-rule`, or the goal unit's title).
 - **Edit or build: `isolation: "worktree"`.** Read-only `review`/`refute`/read-only `explore`
-  runs use `isolation: "shared"`. If T3 refuses `isolation: "worktree"` (e.g. multi-repo
-  project limit or external target repo), log `human_needed` — or, when working in an explicit
-  sandbox repo outside the T3 project, create a git worktree inside that target repo and pass
-  its path with `isolation: "shared"`.
+  runs use `isolation: "shared"`. If T3 cannot create a worktree (e.g. non-git multi-repo T3
+  project root or nested/external `--repo`), use `mu3 wt add --ws <ws> <unit>` (auto-wired into
+  `run bind`) + `isolation: "shared"`, and clean up landed worktrees with `mu3 wt prune --ws <ws>`.
+- **Inline DAG edges:** `mu3 unit add --ws <ws> <id> "<title>" --after <blocker> --before <blocked>`
+  wires edges atomically in one call.
 - Pass prose with `--summary`/`--body` quoted; keep each ≤ a few lines.
 
 ## CLI reference

@@ -17,7 +17,7 @@ Put the criteria, stop rule and concurrency ceiling (`CONCURRENCY: 4`) in the go
 
 ## Each turn
 
-1. `mu3 next --ws <ws>`; for the full picture `mu3 status --ws <ws>`.
+1. `mu3 next --ws <ws>`; for a compact overview `mu3 status --ws <ws>` (add `--section all` for the full snapshot).
 2. **Dispatch** every `ready_unit` up to the ceiling. Per unit:
    1. `mu3 run reserve --ws <ws> --unit <id> --harness <h> --model <m>` → `run.id`.
    2. `delegate_task`: `task` = [brief](brief.md), `clientRequestId = run.id`,
