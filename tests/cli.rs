@@ -2277,3 +2277,552 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"protocol":1,"name":"ho","version":"0
     let rm = ok(&e, &["workspace", "remove", &wid]);
     assert_eq!(rm.data()["workspace"]["state"], "removed");
 }
+
+#[test]
+fn ws_init_refuses_shallow_repo_and_doctor_checks_repos() {
+    let e = env();
+    let origin = e.root.join("origin");
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    fs::write(origin.join("a.txt"), "1\n").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "c1"]);
+    fs::write(origin.join("b.txt"), "2\n").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "c2"]);
+
+    let shallow = e.root.join("shallow");
+    let url = format!("file://{}", origin.display());
+    git(
+        &e.root,
+        &["clone", "--depth", "1", &url, shallow.to_str().unwrap()],
+    );
+
+    // ws init fails early with SHALLOW_REPO instead of waiting for land check.
+    refused(
+        &e,
+        &["ws", "init", "sh-ws", "--repo", s(&shallow)],
+        2,
+        "SHALLOW_REPO",
+    );
+
+    // After unshallowing, ws init succeeds and doctor reports repos ok.
+    git(&shallow, &["fetch", "--unshallow"]);
+    ok(&e, &["ws", "init", "sh-ws", "--repo", s(&shallow)]);
+    let home = home_with(&e, &[]);
+    assert_eq!(run_bin_in(&e, Some(&home), &["init"]).code, 0);
+    let doc = run_bin_in(&e, Some(&home), &["doctor"]);
+    assert_eq!(doc.code, 0, "{}", doc.raw);
+    assert_eq!(doc.data()["healthy"], true, "{}", doc.raw);
+    assert_eq!(doc.data()["checks"][2]["name"], "repos");
+    assert_eq!(doc.data()["checks"][2]["detail"]["complete"], 1);
+}
+
+#[test]
+fn dogfood_workflow_wt_inherit_reobserve_review_hints_land_one_shot_stats_and_status() {
+    let e = env();
+    let repo = e.root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("f.txt"), "base\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    ok(&e, &["ws", "init", "df", "--repo", s(&repo)]);
+    ok(
+        &e,
+        &[
+            "unit", "add", "--ws", "df", "goal", "Ship", "--kind", "goal",
+        ],
+    );
+    // Inline --before and --after edges in one command each.
+    let u1 = ok(
+        &e,
+        &[
+            "unit", "add", "--ws", "df", "u1", "First", "--before", "goal",
+        ],
+    );
+    assert_eq!(u1.data()["edges"].as_array().unwrap().len(), 1);
+    let u2 = ok(
+        &e,
+        &[
+            "unit", "add", "--ws", "df", "u2", "Second", "--after", "u1", "--before", "goal",
+        ],
+    );
+    assert_eq!(u2.data()["edges"].as_array().unwrap().len(), 2);
+
+    // Managed worktree add.
+    let wt1 = ok(&e, &["wt", "add", "--ws", "df", "u1"]);
+    let wt1_path = PathBuf::from(str_of(&wt1.data()["worktree_path"]));
+    assert!(wt1_path.is_dir());
+
+    // Reserve + bind without --worktree auto-inherits the managed worktree.
+    let r1 = ok(
+        &e,
+        &[
+            "run",
+            "reserve",
+            "--ws",
+            "df",
+            "--unit",
+            "u1",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-opus-5",
+        ],
+    );
+    let r1_id = str_of(&r1.data()["run"]["id"]);
+    let b1 = ok(&e, &["run", "bind", &r1_id, "--external-run-id", "ext-1"]);
+    assert_eq!(b1.data()["worktree_inherited"], true, "{}", b1.raw);
+    assert_eq!(
+        b1.data()["run"]["worktree_path"],
+        wt1.data()["worktree_path"]
+    );
+    let orig_base = str_of(&b1.data()["run"]["base_sha"]);
+
+    // Commit in worktree and settle.
+    fs::write(wt1_path.join("f.txt"), "v1\n").unwrap();
+    git(&wt1_path, &["add", "."]);
+    git(&wt1_path, &["commit", "-m", "u1 v1"]);
+    let s1 = ok(&e, &["run", "settle", &r1_id, "--status", "done"]);
+    let head_v1 = str_of(&s1.data()["run"]["head_sha"]);
+
+    // Review fails -> context-aware next hints include follow-up work run AND finding.
+    let rev1 = ok(
+        &e,
+        &[
+            "run",
+            "reserve",
+            "--ws",
+            "df",
+            "--unit",
+            "u1",
+            "--kind",
+            "review",
+            "--subject-sha",
+            &head_v1,
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-6.2-sol",
+        ],
+    );
+    let rev1_id = str_of(&rev1.data()["run"]["id"]);
+    let rev1_s = ok(
+        &e,
+        &[
+            "run",
+            "settle",
+            &rev1_id,
+            "--status",
+            "done",
+            "--verdict",
+            "fail",
+            "--summary",
+            "tiny nit",
+        ],
+    );
+    let hints: Vec<Vec<String>> = rev1_s.json["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            h["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap().to_string())
+                .collect()
+        })
+        .collect();
+    assert!(
+        hints.iter().any(|a| a.contains(&"reserve".to_string())),
+        "expected follow-up work run hint: {hints:?}"
+    );
+    assert!(
+        hints.iter().any(|a| a.contains(&"finding".to_string())),
+        "expected finding hint: {hints:?}"
+    );
+
+    // Orchestrator applies a small fix directly in the worktree and calls `run reobserve`.
+    fs::write(wt1_path.join("f.txt"), "v2\n").unwrap();
+    git(&wt1_path, &["add", "."]);
+    git(&wt1_path, &["commit", "-m", "u1 small fix"]);
+    let reobs = ok(&e, &["run", "reobserve", &r1_id]);
+    assert_eq!(reobs.data()["changed"], true, "{}", reobs.raw);
+    assert_eq!(reobs.data()["previous_head_sha"], head_v1);
+    assert_eq!(reobs.data()["run"]["base_sha"], orig_base);
+    let head_v2 = str_of(&reobs.data()["run"]["head_sha"]);
+    assert_ne!(head_v1, head_v2);
+
+    // Follow-up review passes on head_v2.
+    let rev2 = ok(
+        &e,
+        &[
+            "run",
+            "reserve",
+            "--ws",
+            "df",
+            "--unit",
+            "u1",
+            "--kind",
+            "review",
+            "--subject-sha",
+            &head_v2,
+            "--provider",
+            "openai",
+            "--model",
+            "gpt-6.2-sol",
+        ],
+    );
+    let rev2_id = str_of(&rev2.data()["run"]["id"]);
+    ok(
+        &e,
+        &[
+            "run",
+            "settle",
+            &rev2_id,
+            "--status",
+            "done",
+            "--verdict",
+            "pass",
+        ],
+    );
+
+    // wt rm refuses while unlanded; land check --record --close refuses before merge.
+    refused(
+        &e,
+        &["wt", "rm", "--ws", "df", "u1"],
+        2,
+        "WORKTREE_UNLANDED",
+    );
+    refused(
+        &e,
+        &["land", "check", "--ws", "df", "u1", "--record", "--close"],
+        2,
+        "NOT_LANDED",
+    );
+
+    // Fast-forward merge onto main, then one-shot `land check --record --close`.
+    git(&repo, &["merge", "--ff-only", &head_v2]);
+    let lc = ok(
+        &e,
+        &["land", "check", "--ws", "df", "u1", "--record", "--close"],
+    );
+    assert_eq!(lc.data()["solid"], true, "{}", lc.raw);
+    assert_eq!(lc.data()["closed"], true, "{}", lc.raw);
+    assert_eq!(lc.data()["unit_state"], "done", "{}", lc.raw);
+
+    // wt prune --dry-run reports u1 removable, then wt prune removes it.
+    let pd = ok(&e, &["wt", "prune", "--ws", "df", "--dry-run"]);
+    assert_eq!(pd.data()["removed"].as_array().unwrap().len(), 1);
+    assert!(wt1_path.is_dir());
+    let pr = ok(&e, &["wt", "prune", "--ws", "df"]);
+    assert_eq!(pr.data()["removed"].as_array().unwrap().len(), 1);
+    assert!(!wt1_path.exists());
+
+    // ws stats reports review rounds, first-pass rate (0.0 since round 1 failed), models, landings.
+    let st = ok(&e, &["ws", "stats", "df"]);
+    assert_eq!(st.data()["reviews"]["total"], 2, "{}", st.raw);
+    assert_eq!(st.data()["reviews"]["pass"], 1);
+    assert_eq!(st.data()["reviews"]["fail"], 1);
+    assert_eq!(st.data()["reviews"]["first_pass_units"], 0);
+    assert_eq!(st.data()["landings"]["solid_units"], 1);
+    assert!(!st.data()["models"].as_array().unwrap().is_empty());
+
+    // Progressive-disclosure `mu3 status`: default is compact with counts, units, sections, and drilldown hints.
+    let ov = ok(&e, &["status", "--ws", "df"]);
+    assert!(ov.data()["counts"].is_object(), "{}", ov.raw);
+    assert!(ov.data()["units"].is_array(), "{}", ov.raw);
+    assert!(ov.data()["sections"].is_object(), "{}", ov.raw);
+    assert!(
+        ov.data()["runs"].is_null(),
+        "default status must not dump full runs"
+    );
+    let ov_hints: Vec<Vec<String>> = ov.json["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| {
+            h["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap().to_string())
+                .collect()
+        })
+        .collect();
+    assert!(
+        ov_hints
+            .iter()
+            .any(|a| a == &["mu3", "status", "--ws", "df", "--section", "runs"]),
+        "expected drilldown hint for runs: {ov_hints:?}"
+    );
+
+    // Targeted `--section dag` and `--section runs` return only requested chunks.
+    let dag = ok(&e, &["status", "--ws", "df", "--section", "dag"]);
+    assert_eq!(dag.data()["edges"].as_array().unwrap().len(), 3);
+    assert!(dag.data()["runs"].is_null());
+    let runs_sec = ok(&e, &["status", "--ws", "df", "--section", "runs"]);
+    assert_eq!(runs_sec.data()["runs"].as_array().unwrap().len(), 3);
+    assert!(runs_sec.data()["edges"].is_null());
+}
+
+#[test]
+fn audit_regressions_wt_reobserve_land_stats_and_doctor() {
+    let e = env();
+    let repo = e.root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("f.txt"), "base\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    ok(&e, &["ws", "init", "ar", "--repo", s(&repo)]);
+    ok(&e, &["unit", "add", "--ws", "ar", "u1", "Code unit"]);
+    ok(&e, &["unit", "add", "--ws", "ar", "u2", "Open blocker"]);
+    ok(
+        &e,
+        &["unit", "add", "--ws", "ar", "../../../esc", "Escaped id"],
+    );
+
+    // f7: path traversal refused in wt add.
+    refused(
+        &e,
+        &["wt", "add", "--ws", "ar", "../../../esc"],
+        2,
+        "UNSAFE_WORKTREE_PATH",
+    );
+
+    // f13: option injection via --from=--no-checkout refused.
+    let inj = run_bin(
+        &e,
+        &["wt", "add", "--ws", "ar", "u1", "--from=--no-checkout"],
+    );
+    assert_ne!(
+        inj.code, 0,
+        "expected --from=--no-checkout refusal: {}",
+        inj.raw
+    );
+
+    // f1 + f5: wt add --dir with custom path doesn't promise auto-pickup.
+    let custom_dir = e.root.join("custom-wt");
+    let cwt = ok(
+        &e,
+        &["wt", "add", "--ws", "ar", "u2", "--dir", s(&custom_dir)],
+    );
+    assert!(custom_dir.is_dir());
+    let why = cwt.json["next"][0]["why"].as_str().unwrap();
+    assert!(
+        why.contains("--worktree"),
+        "expected explicit --worktree hint for --dir: {why}"
+    );
+
+    // Create managed worktree for u1.
+    let wt1 = ok(&e, &["wt", "add", "--ws", "ar", "u1"]);
+    let wt1_path = PathBuf::from(str_of(&wt1.data()["worktree_path"]));
+
+    // Reserve + bind u1, commit v1, settle.
+    let r1 = ok(&e, &["run", "reserve", "--ws", "ar", "--unit", "u1"]);
+    let r1_id = str_of(&r1.data()["run"]["id"]);
+    ok(&e, &["run", "bind", &r1_id, "--external-run-id", "e1"]);
+    // f4: reobserve on running (non-done) work run refuses with RUN_NOT_DONE before observing.
+    refused(&e, &["run", "reobserve", &r1_id], 2, "RUN_NOT_DONE");
+
+    fs::write(wt1_path.join("f.txt"), "v1\n").unwrap();
+    git(&wt1_path, &["add", "."]);
+    git(&wt1_path, &["commit", "-m", "v1"]);
+    let s1 = ok(&e, &["run", "settle", &r1_id, "--status", "done"]);
+    let head_v1 = str_of(&s1.data()["run"]["head_sha"]);
+
+    // f4: reobserve with mismatched --worktree refuses WORKTREE_MISMATCH.
+    refused(
+        &e,
+        &["run", "reobserve", &r1_id, "--worktree", s(&custom_dir)],
+        2,
+        "WORKTREE_MISMATCH",
+    );
+
+    // f4: reobserve on a review run refuses REOBSERVE_NOT_WORK (not NO_WORKTREE).
+    let rev = ok(
+        &e,
+        &[
+            "run",
+            "reserve",
+            "--ws",
+            "ar",
+            "--unit",
+            "u1",
+            "--kind",
+            "review",
+            "--subject-sha",
+            &head_v1,
+        ],
+    );
+    let rev_id = str_of(&rev.data()["run"]["id"]);
+    refused(&e, &["run", "reobserve", &rev_id], 2, "REOBSERVE_NOT_WORK");
+    ok(
+        &e,
+        &[
+            "run",
+            "settle",
+            &rev_id,
+            "--status",
+            "done",
+            "--verdict",
+            "pass",
+        ],
+    );
+
+    // f14: standalone (unit-less) review does not inflate avg_rounds_per_unit.
+    let srev = ok(&e, &["run", "reserve", "--ws", "ar", "--kind", "review"]);
+    let srev_id = str_of(&srev.data()["run"]["id"]);
+    ok(
+        &e,
+        &[
+            "run",
+            "settle",
+            &srev_id,
+            "--status",
+            "done",
+            "--verdict",
+            "pass",
+        ],
+    );
+    let st = ok(&e, &["ws", "stats", "ar"]);
+    assert_eq!(st.data()["reviews"]["total"], 2, "{}", st.raw);
+    assert_eq!(
+        st.data()["reviews"]["avg_rounds_per_unit"],
+        1.0,
+        "{}",
+        st.raw
+    );
+
+    // f5: remote_loop run must not inherit a local worktree path.
+    let rr = ok(
+        &e,
+        &[
+            "run",
+            "reserve",
+            "--ws",
+            "ar",
+            "--unit",
+            "u1",
+            "--placement",
+            "remote_loop",
+        ],
+    );
+    let rr_id = str_of(&rr.data()["run"]["id"]);
+    let rrb = ok(&e, &["run", "bind", &rr_id, "--external-run-id", "er1"]);
+    assert_eq!(rrb.data()["worktree_inherited"], false, "{}", rrb.raw);
+    assert!(rrb.data()["run"]["worktree_path"].is_null());
+    ok(&e, &["run", "settle", &rr_id, "--status", "cancelled"]);
+
+    // f9: land check --record --close refused by Close Guard (open blocker u2) leaves 0 landings.
+    ok(&e, &["unit", "edge", "--ws", "ar", "u2", "u1"]);
+    git(&repo, &["merge", "--ff-only", &head_v1]);
+    refused(
+        &e,
+        &["land", "check", "--ws", "ar", "u1", "--record", "--close"],
+        2,
+        "CLOSE_GUARD",
+    );
+    let chk_after = ok(&e, &["land", "check", "--ws", "ar", "u1"]);
+    assert!(
+        chk_after.data()["last_recorded"].is_null(),
+        "refused --close must not leave a recorded landing: {}",
+        chk_after.raw
+    );
+
+    // Record landing for v1, then add a new unlanded commit v2 in wt1:
+    // f2: wt rm and wt prune MUST refuse to delete wt1 because v2 is not landed!
+    ok(&e, &["land", "check", "--ws", "ar", "u1", "--record"]);
+    fs::write(wt1_path.join("f.txt"), "v2-unlanded\n").unwrap();
+    git(&wt1_path, &["add", "."]);
+    git(&wt1_path, &["commit", "-m", "v2 unlanded"]);
+    refused(
+        &e,
+        &["wt", "rm", "--ws", "ar", "u1"],
+        2,
+        "WORKTREE_UNLANDED",
+    );
+
+    // f3 + f8: wt prune skips unmanaged custom_dir and main repo, and never aborts mid-loop.
+    let r_main = ok(&e, &["run", "reserve", "--ws", "ar", "--unit", "u2"]);
+    let r_main_id = str_of(&r_main.data()["run"]["id"]);
+    ok(
+        &e,
+        &[
+            "run",
+            "bind",
+            &r_main_id,
+            "--external-run-id",
+            "em1",
+            "--worktree",
+            s(&repo),
+        ],
+    );
+    ok(&e, &["run", "settle", &r_main_id, "--status", "cancelled"]);
+    ok(
+        &e,
+        &[
+            "unit", "state", "--ws", "ar", "u2", "rejected", "--reason", "drop",
+        ],
+    );
+    let pr = ok(&e, &["wt", "prune", "--ws", "ar"]);
+    assert_eq!(
+        pr.data()["removed"].as_array().unwrap().len(),
+        0,
+        "{}",
+        pr.raw
+    );
+    let reasons: Vec<&str> = pr.data()["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["reason"].as_str().unwrap())
+        .collect();
+    assert!(reasons.contains(&"main_worktree"), "{reasons:?}");
+    assert!(reasons.contains(&"unlanded"), "{reasons:?}");
+
+    // f12: wt rm --force --reason records forced + reason in event meta.
+    ok(
+        &e,
+        &[
+            "wt",
+            "rm",
+            "--ws",
+            "ar",
+            "u1",
+            "--force",
+            "--reason",
+            "discard v2",
+        ],
+    );
+    let evs = ok(&e, &["log", "list", "--ws", "ar", "--unit", "u1"]);
+    let rm_ev = evs.data()["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ev| ev["meta"]["op"] == "wt_rm")
+        .expect("wt_rm audit event");
+    assert_eq!(rm_ev["meta"]["forced"], true);
+    assert_eq!(rm_ev["meta"]["reason"], "discard v2");
+
+    // f11: doctor repos check stays ok:true on non-git repo warning.
+    let nongit = e.root.join("plain-dir");
+    fs::create_dir_all(&nongit).unwrap();
+    ok(&e, &["ws", "init", "ng", "--repo", s(&nongit)]);
+    let home = home_with(&e, &[]);
+    assert_eq!(run_bin_in(&e, Some(&home), &["init"]).code, 0);
+    let doc = run_bin_in(&e, Some(&home), &["doctor"]);
+    assert_eq!(doc.data()["healthy"], true, "{}", doc.raw);
+    let repos_chk = doc.data()["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "repos")
+        .unwrap();
+    assert_eq!(repos_chk["ok"], true, "{}", doc.raw);
+}

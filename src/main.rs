@@ -28,7 +28,7 @@ use mu3::git::{self, LandingCheck};
 use mu3::model::*;
 use mu3::ops::{
     self, EventFilter, GuardOpts, LandingInput, NewEvent, ReceiptBegin, RunBind, RunFilter,
-    RunReserve, RunSettle, StateOpts, Violation,
+    RunReserve, RunSettle, StateOpts, StatusSection, Violation,
 };
 use mu3::plugin;
 
@@ -67,6 +67,11 @@ enum_parser!(
     EventKind,
     "brief|note|human_needed|human_resolved|mutation|log"
 );
+enum_parser!(
+    p_status_section,
+    StatusSection,
+    "summary|units|dag|runs|waves|human|next|all"
+);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -101,6 +106,9 @@ enum Cmd {
     /// Landing ladder
     #[command(subcommand)]
     Land(LandCmd),
+    /// Managed git worktrees for external/nested `--repo` workstreams
+    #[command(subcommand)]
+    Wt(WtCmd),
     /// Event log
     #[command(subcommand)]
     Log(LogCmd),
@@ -118,7 +126,7 @@ enum Cmd {
     Workspace(WorkspaceCmd),
     /// Priority queue of what needs attention
     Next(NextArgs),
-    /// Full structured snapshot of a workstream
+    /// Progressive-disclosure status overview (or targeted `--section` chunks)
     Status(StatusArgs),
     /// Read-only SQL over the mu3 database
     Sql(SqlArgs),
@@ -158,6 +166,8 @@ enum WsCmd {
     List(WsListArgs),
     /// Show one workstream with its units and edges
     Show(WsNameArgs),
+    /// Aggregated workstream metrics (review rounds, first-pass rate, model breakdown, landings)
+    Stats(WsNameArgs),
     /// Close a workstream (Close Guard)
     Close(WsCloseArgs),
     /// Reopen a closed workstream
@@ -245,6 +255,12 @@ struct UnitAddArgs {
     /// Target placement: local|remote_workspace|remote_loop
     #[arg(long, value_parser = p_placement, value_name = "local|remote_workspace|remote_loop")]
     placement: Option<Placement>,
+    /// Add blocker edge(s) `<blocker> -> <this_unit>` atomically (repeatable)
+    #[arg(long = "after", value_name = "LOCAL_ID")]
+    after: Vec<String>,
+    /// Add dependent edge(s) `<this_unit> -> <blocked>` atomically (repeatable)
+    #[arg(long = "before", value_name = "LOCAL_ID")]
+    before: Vec<String>,
 }
 
 #[derive(Args, Debug, Serialize)]
@@ -326,6 +342,8 @@ enum RunCmd {
     Settle(RunSettleArgs),
     /// Record a disposition for a work/explore arm
     Dispose(RunDisposeArgs),
+    /// Re-observe a settled `work` run's worktree after an orchestrator-applied small fix
+    Reobserve(RunReobserveArgs),
     /// Collect a remote run head into `refs/mu3/<run_id>` via `link.fetch`
     Fetch(RunIdArgs),
     /// List runs
@@ -427,6 +445,14 @@ struct RunIdArgs {
 }
 
 #[derive(Args, Debug, Serialize)]
+struct RunReobserveArgs {
+    run_id: String,
+    /// Optional worktree path override (defaults to the run's recorded `worktree_path`)
+    #[arg(long)]
+    worktree: Option<PathBuf>,
+}
+
+#[derive(Args, Debug, Serialize)]
 struct RunListArgs {
     #[arg(long)]
     ws: String,
@@ -456,6 +482,62 @@ struct LandCheckArgs {
     #[arg(long)]
     ws: String,
     local_id: String,
+    /// Persist the landing when `solid: true` (refuses if not solid)
+    #[arg(long)]
+    record: bool,
+    /// Also transition the unit to `done` via Close Guard (implies `--record`)
+    #[arg(long)]
+    close: bool,
+}
+
+// ---- wt ----
+
+#[derive(Subcommand, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WtCmd {
+    /// Create a detached worktree for a unit (default: `<state_dir>/worktrees/<ws>/<unit>`)
+    Add(WtAddArgs),
+    /// Remove a unit's worktree (refuses if dirty or unlanded unless `--force --reason`)
+    Rm(WtRmArgs),
+    /// Remove worktrees for all clean, landed/closed units in a workstream
+    Prune(WtPruneArgs),
+}
+
+#[derive(Args, Debug, Serialize)]
+struct WtAddArgs {
+    #[arg(long)]
+    ws: String,
+    local_id: String,
+    /// Custom worktree directory (default: `<db_dir>/worktrees/<ws>/<unit>`)
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// Git ref/commit to check out (default: the workstream's `base_ref`)
+    #[arg(long)]
+    from: Option<String>,
+}
+
+#[derive(Args, Debug, Serialize)]
+struct WtRmArgs {
+    #[arg(long)]
+    ws: String,
+    local_id: String,
+    /// Explicit worktree path override
+    #[arg(long)]
+    path: Option<PathBuf>,
+    /// Force removal even if dirty or unlanded (requires `--reason`)
+    #[arg(long)]
+    force: bool,
+    #[arg(long)]
+    reason: Option<String>,
+}
+
+#[derive(Args, Debug, Serialize)]
+struct WtPruneArgs {
+    #[arg(long)]
+    ws: String,
+    /// Preview which worktrees would be removed or skipped without touching disk
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args, Debug, Serialize)]
@@ -669,6 +751,9 @@ struct NextArgs {
 struct StatusArgs {
     #[arg(long)]
     ws: String,
+    /// Fetch specific chunk(s) instead of the compact overview: summary|units|dag|runs|waves|human|next|all (repeatable)
+    #[arg(long = "section", value_parser = p_status_section, value_name = "summary|units|dag|runs|waves|human|next|all")]
+    section: Vec<StatusSection>,
 }
 
 #[derive(Args, Debug, Serialize)]
@@ -690,7 +775,7 @@ impl Cmd {
                 WsCmd::Close(_) => "ws.close",
                 WsCmd::Reopen(_) => "ws.reopen",
                 WsCmd::Archive(_) => "ws.archive",
-                WsCmd::List(_) | WsCmd::Show(_) => return None,
+                WsCmd::List(_) | WsCmd::Show(_) | WsCmd::Stats(_) => return None,
             },
             Cmd::Unit(c) => match c {
                 UnitCmd::Add(_) => "unit.add",
@@ -706,12 +791,20 @@ impl Cmd {
                 RunCmd::Bind(_) => "run.bind",
                 RunCmd::Settle(_) => "run.settle",
                 RunCmd::Dispose(_) => "run.dispose",
+                RunCmd::Reobserve(_) => "run.reobserve",
                 RunCmd::Fetch(_) => "run.fetch",
                 RunCmd::List(_) => return None,
             },
             Cmd::Land(c) => match c {
                 LandCmd::Record(_) => "land.record",
+                LandCmd::Check(a) if a.record || a.close => "land.check",
                 LandCmd::Check(_) => return None,
+            },
+            Cmd::Wt(c) => match c {
+                WtCmd::Add(_) => "wt.add",
+                WtCmd::Rm(_) => "wt.rm",
+                WtCmd::Prune(a) if a.dry_run => return None,
+                WtCmd::Prune(_) => "wt.prune",
             },
             Cmd::Log(c) => match c {
                 LogCmd::Add(_) => "log.add",
@@ -961,6 +1054,7 @@ fn execute(ctx: &Ctx, cmd: &Cmd) -> Result<Out> {
             WsCmd::Init(a) => ws_init(ctx, a),
             WsCmd::List(a) => ws_list(ctx, a),
             WsCmd::Show(a) => ws_show(ctx, a),
+            WsCmd::Stats(a) => ws_stats(ctx, a),
             WsCmd::Close(a) => ws_close(ctx, a),
             WsCmd::Reopen(a) => ws_reopen(ctx, a),
             WsCmd::Archive(a) => ws_archive(ctx, a),
@@ -979,12 +1073,18 @@ fn execute(ctx: &Ctx, cmd: &Cmd) -> Result<Out> {
             RunCmd::Bind(a) => run_bind(ctx, a),
             RunCmd::Settle(a) => run_settle(ctx, a),
             RunCmd::Dispose(a) => run_dispose(ctx, a),
+            RunCmd::Reobserve(a) => run_reobserve(ctx, a),
             RunCmd::Fetch(a) => run_fetch(ctx, a),
             RunCmd::List(a) => run_list(ctx, a),
         },
         Cmd::Land(c) => match c {
             LandCmd::Check(a) => land_check(ctx, a),
             LandCmd::Record(a) => land_record(ctx, a),
+        },
+        Cmd::Wt(c) => match c {
+            WtCmd::Add(a) => wt_add(ctx, a),
+            WtCmd::Rm(a) => wt_rm(ctx, a),
+            WtCmd::Prune(a) => wt_prune(ctx, a),
         },
         Cmd::Log(c) => match c {
             LogCmd::Add(a) => log_add(ctx, a),
@@ -1155,6 +1255,9 @@ fn ws_init(ctx: &Ctx, a: &WsInitArgs) -> Result<Out> {
                     c.display()
                 )));
             }
+            if git::is_git_repo(&c) {
+                git::ensure_complete_repo(&c)?;
+            }
             Some(c)
         }
         None => None,
@@ -1211,6 +1314,14 @@ fn ws_show(ctx: &Ctx, a: &WsNameArgs) -> Result<Out> {
     )
 }
 
+fn ws_stats(ctx: &Ctx, a: &WsNameArgs) -> Result<Out> {
+    let stats = ops::ws_stats(&ctx.conn, &a.name)?;
+    ok(
+        stats,
+        vec![hint!("Inspect compact workstream status"; "status", "--ws", &a.name)],
+    )
+}
+
 fn ws_close(ctx: &Ctx, a: &WsCloseArgs) -> Result<Out> {
     let conn = &ctx.conn;
     let ws = ops::ws_get(conn, &a.name)?;
@@ -1257,7 +1368,7 @@ fn ws_archive(ctx: &Ctx, a: &WsNameArgs) -> Result<Out> {
 // ===========================================================================
 
 fn unit_add(ctx: &Ctx, a: &UnitAddArgs) -> Result<Out> {
-    let u = ops::unit_add(
+    let (u, edges) = ops::unit_add_with_edges(
         &ctx.conn,
         &a.ws,
         &a.local_id,
@@ -1265,6 +1376,8 @@ fn unit_add(ctx: &Ctx, a: &UnitAddArgs) -> Result<Out> {
         a.kind,
         a.deliverable,
         a.placement.map(|p| p.as_str()),
+        &a.after,
+        &a.before,
     )?;
     let mut next = vec![hint!(
         "Make another unit wait for this one";
@@ -1276,7 +1389,7 @@ fn unit_add(ctx: &Ctx, a: &UnitAddArgs) -> Result<Out> {
             "run", "reserve", "--ws", &a.ws, "--unit", &u.local_id
         ));
     }
-    ok(json!({ "unit": u }), next)
+    ok(json!({ "unit": u, "edges": edges }), next)
 }
 
 fn unit_get(ctx: &Ctx, a: &UnitGetArgs) -> Result<Out> {
@@ -1582,9 +1695,49 @@ fn run_bind(ctx: &Ctx, a: &RunBindArgs) -> Result<Out> {
         None => None,
     };
 
+    // Auto-carry `--worktree` on follow-up local `work` runs (or pick up a managed `mu3 wt add`
+    // dir) when neither `--worktree` nor `--workspace-id` was supplied.
+    let mut worktree_inherited = false;
+    let effective_worktree: Option<PathBuf> = if a.worktree.is_some() {
+        a.worktree.clone()
+    } else if workspace.is_none()
+        && run.workspace_id.is_none()
+        && run.worktree_path.is_none()
+        && run.kind == RunKind::Work
+        && run.placement == Placement::Local
+    {
+        if let Some(uid) = run.unit_id {
+            let from_prior =
+                ops::unit_latest_worktree(conn, uid, Some(&run.id), run.wave.as_deref())?
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir());
+            let from_managed = if from_prior.is_none() {
+                unit_by_row_id(conn, &ws, uid)?
+                    .and_then(|u| managed_wt_path(ctx, &ws.name, &u.local_id).ok())
+                    .filter(|p| p.is_dir())
+            } else {
+                None
+            };
+            let picked = from_prior.or(from_managed);
+            if picked.is_some() {
+                worktree_inherited = true;
+            }
+            picked
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // External observation first (outside any transaction).
-    let obs = observe_run(conn, &run, a.worktree.as_deref(), workspace.as_ref())?;
-    let raw_worktree = a.worktree.as_ref().map(|p| path_string(p));
+    let obs = observe_run(
+        conn,
+        &run,
+        effective_worktree.as_deref(),
+        workspace.as_ref(),
+    )?;
+    let raw_worktree = effective_worktree.as_ref().map(|p| path_string(p));
     // First write wins: the base recorded at `run reserve` is never replaced.
     let base_to_set = if run.base_sha.is_none() {
         obs.as_ref().and_then(|o| observed_base(&ws, o))
@@ -1611,7 +1764,10 @@ fn run_bind(ctx: &Ctx, a: &RunBindArgs) -> Result<Out> {
         "When the agent finishes, settle the run (mu3 observes head_sha and the diff)";
         "run", "settle", &run.id, "--status", "done"
     )];
-    ok(json!({ "run": run, "observed": obs }), next)
+    ok(
+        json!({ "run": run, "observed": obs, "worktree_inherited": worktree_inherited }),
+        next,
+    )
 }
 
 /// Ensure `head` exists in the workstream repo, collecting it through `link.fetch`
@@ -1692,6 +1848,118 @@ fn fetch_head(conn: &Connection, run: &Run, ws: &Workstream, head: &str) -> Resu
         ));
     }
     Ok(json!({ "ref": target, "sha": head, "host": host.name }))
+}
+
+fn run_reobserve(ctx: &Ctx, a: &RunReobserveArgs) -> Result<Out> {
+    let conn = &ctx.conn;
+    let run = ops::run_get(conn, &a.run_id)?;
+    if run.kind != RunKind::Work {
+        return Err(guard(
+            "REOBSERVE_NOT_WORK",
+            format!(
+                "only work runs can be reobserved (run {} is {})",
+                run.id, run.kind
+            ),
+            json!({ "run": run.id, "kind": run.kind }),
+        ));
+    }
+    if run.status != RunStatus::Done {
+        return Err(guard(
+            "RUN_NOT_DONE",
+            format!(
+                "only settled done work runs can be reobserved (run {} is {})",
+                run.id, run.status
+            ),
+            json!({ "run": run.id, "status": run.status }),
+        ));
+    }
+    if let (Some(passed), Some(bound)) = (&a.worktree, &run.worktree_path) {
+        let passed_abs = abs_path(passed)?;
+        let bound_abs = abs_path(Path::new(bound))?;
+        let p_canon = std::fs::canonicalize(&passed_abs).unwrap_or(passed_abs);
+        let b_canon = std::fs::canonicalize(&bound_abs).unwrap_or(bound_abs);
+        if p_canon != b_canon {
+            return Err(guard(
+                "WORKTREE_MISMATCH",
+                format!(
+                    "--worktree {} does not match run {}'s bound worktree {}",
+                    p_canon.display(),
+                    run.id,
+                    b_canon.display()
+                ),
+                json!({
+                    "run": run.id,
+                    "bound_worktree": b_canon.display().to_string(),
+                    "passed_worktree": p_canon.display().to_string(),
+                }),
+            ));
+        }
+    }
+    let ws = ws_by_row_id(conn, run.workstream_id)?;
+    let workspace = match &run.workspace_id {
+        Some(id) => Some(ops::workspace_get(conn, id)?),
+        None => None,
+    };
+    let wt_override = match &a.worktree {
+        Some(p) => Some(abs_path(p)?),
+        None => None,
+    };
+    let obs =
+        observe_run(conn, &run, wt_override.as_deref(), workspace.as_ref())?.ok_or_else(|| {
+            guard(
+                "NO_WORKTREE",
+                format!("run {} has no worktree or workspace to reobserve", run.id),
+                json!({ "run": run.id }),
+            )
+        })?;
+    if run.disposition == Some(Disposition::Kept) && obs.dirty {
+        return Err(guard(
+            "WORKTREE_DIRTY",
+            format!(
+                "kept work run {} cannot be reobserved with a dirty worktree",
+                run.id
+            ),
+            json!({
+                "run": run.id,
+                "dirty": obs.dirty,
+                "untracked_count": obs.untracked_count,
+            }),
+        ));
+    }
+    let has_diff = if let (Some(base), Some(p)) = (run.base_sha.as_deref(), obs.path.as_deref()) {
+        Some(git::has_non_empty_diff(Path::new(p), base, &obs.head_sha)?)
+    } else if let (Some(base), Some(r)) = (run.base_sha.as_deref(), ws.repo.as_deref()) {
+        Some(git::has_non_empty_diff(Path::new(r), base, &obs.head_sha)?)
+    } else {
+        None
+    };
+    let (updated, prev) = ops::run_reobserve(
+        conn,
+        &run.id,
+        &obs.head_sha,
+        obs.branch.as_deref(),
+        has_diff,
+    )?;
+    let changed = prev.as_deref() != Some(obs.head_sha.as_str());
+    let mut next = vec![];
+    if let Some(u) = updated
+        .unit_id
+        .and_then(|id| unit_by_row_id(conn, &ws, id).ok().flatten())
+    {
+        next.push(hint!(
+            "Reserve a re-review run against the updated head_sha";
+            "run", "reserve", "--ws", &ws.name, "--unit", &u.local_id, "--kind", "review", "--subject-sha", &obs.head_sha
+        ));
+    }
+    ok(
+        json!({
+            "run": updated,
+            "observed": obs,
+            "previous_head_sha": prev,
+            "changed": changed,
+        }),
+        next,
+    )
 }
 
 fn run_fetch(ctx: &Ctx, a: &RunIdArgs) -> Result<Out> {
@@ -1833,6 +2101,17 @@ fn run_settle(ctx: &Ctx, a: &RunSettleArgs) -> Result<Out> {
         && run.kind == RunKind::Review
         && run.verdict == Some(Verdict::Fail)
     {
+        if let Some(u) = run
+            .unit_id
+            .and_then(|id| unit_by_row_id(conn, &ws, id).ok().flatten())
+        {
+            if u.deliverable == Deliverable::Code {
+                next.push(hint!(
+                    "Iterative fix: reserve a follow-up work run on the same unit (or apply a small fix and run `mu3 run reobserve`)";
+                    "run", "reserve", "--ws", &ws.name, "--unit", &u.local_id, "--kind", "work"
+                ));
+            }
+        }
         next.push(hint!(
             "Review failed: record each surviving issue as a finding unit blocking the goal";
             "unit", "add", "--ws", &ws.name, "<finding_id>", "<severity: summary>", "--kind", "finding", "--deliverable", "none"
@@ -1999,10 +2278,90 @@ fn land_check(ctx: &Ctx, a: &LandCheckArgs) -> Result<Out> {
     let conn = &ctx.conn;
     let lc = land_ctx(conn, &a.ws, &a.local_id)?;
     let check = eval_landing(conn, &lc.ws, &lc.run, None)?;
-    let last = ops::landing_latest(conn, lc.unit.id, Some(&lc.run.id))?;
+    let do_record = a.record || a.close;
+    let mut recorded: Option<Landing> = None;
+    let mut closed_outcome: Option<ops::UnitStateOutcome> = None;
+
+    if do_record {
+        if !check.rung.is_solid() {
+            return Err(Mu3Error::GuardRefused {
+                code: "NOT_LANDED",
+                message: format!(
+                    "unit '{}' is not solidly landed (rung={}): {}",
+                    lc.unit.local_id, check.rung, check.detail
+                ),
+                details: json!({
+                    "unit": lc.unit.local_id,
+                    "run_id": lc.run.id,
+                    "rung": check.rung,
+                    "detail": check.detail,
+                }),
+                next: vec![hint!(
+                    "Merge/squash onto the target ref, then attest if squashed";
+                    "land", "record", "--ws", &a.ws, &a.local_id, "--landed-sha", "<sha>", "--landed-base-sha", "<sha>"
+                )],
+            });
+        }
+        if a.close {
+            // Check Close Guard BEFORE writing a landing row so a refused `--close` never
+            // leaves a partial landing mutation behind.
+            let dry = ops::unit_state(
+                conn,
+                &a.ws,
+                &a.local_id,
+                UnitStatus::Done,
+                StateOpts {
+                    dry_run: true,
+                    ..StateOpts::default()
+                },
+                |_u, r| live_solid(conn, &lc.ws, r),
+            )?;
+            if !dry.would_pass {
+                return Err(violations_refusal(
+                    "unit state done",
+                    &dry.violations,
+                    json!({ "unit": dry.unit.local_id }),
+                ));
+            }
+        }
+        let persist_att = if check.rung == LandingRung::Attested {
+            recorded_attestation(conn, &lc.run.id).ok().flatten()
+        } else {
+            None
+        };
+        recorded = Some(ops::landing_record(
+            conn,
+            &LandingInput {
+                run_id: &lc.run.id,
+                rung: check.rung,
+                base_sha: lc.run.base_sha.as_deref(),
+                source_sha: lc.run.head_sha.as_deref(),
+                landed_base_sha: persist_att.as_ref().map(|(b, _)| b.as_str()),
+                landed_sha: persist_att.as_ref().map(|(_, s)| s.as_str()),
+            },
+        )?);
+        if a.close {
+            let out = ops::unit_state(
+                conn,
+                &a.ws,
+                &a.local_id,
+                UnitStatus::Done,
+                StateOpts::default(),
+                |_u, r| live_solid(conn, &lc.ws, r),
+            )?;
+            closed_outcome = Some(out);
+        }
+    }
+
+    let last = recorded
+        .clone()
+        .or(ops::landing_latest(conn, lc.unit.id, Some(&lc.run.id))?);
     let mut data = serde_json::to_value(&check)?;
     if let Value::Object(m) = &mut data {
-        m.insert("check".into(), json!({ "rung": check.rung, "remote_uncollected": check.remote_uncollected, "detail": check.detail }));
+        m.insert(
+            "check".into(),
+            json!({ "rung": check.rung, "remote_uncollected": check.remote_uncollected, "detail": check.detail }),
+        );
         m.insert("solid".into(), json!(check.rung.is_solid()));
         m.insert("unit".into(), json!(lc.unit.local_id));
         m.insert("run_id".into(), json!(lc.run.id));
@@ -2010,6 +2369,13 @@ fn land_check(ctx: &Ctx, a: &LandCheckArgs) -> Result<Out> {
         m.insert("base_sha".into(), json!(lc.run.base_sha));
         m.insert("source_sha".into(), json!(lc.run.head_sha));
         m.insert("last_recorded".into(), json!(last));
+        if let Some(rec) = &recorded {
+            m.insert("landing".into(), json!(rec));
+        }
+        if let Some(co) = &closed_outcome {
+            m.insert("closed".into(), json!(co.unit.status == UnitStatus::Done));
+            m.insert("unit_state".into(), json!(co.unit.status));
+        }
     }
     let mut next = vec![];
     if check.remote_uncollected {
@@ -2018,26 +2384,32 @@ fn land_check(ctx: &Ctx, a: &LandCheckArgs) -> Result<Out> {
             "run", "fetch", &lc.run.id
         ));
     }
-    match check.rung {
-        LandingRung::Landed | LandingRung::Attested => {
-            let already_recorded = last.as_ref().is_some_and(|l| l.rung.is_solid());
-            if !already_recorded {
+    if closed_outcome.is_some() {
+        next.push(hint!("See what is ready next"; "next", "--ws", &a.ws));
+    } else {
+        match check.rung {
+            LandingRung::Landed | LandingRung::Attested => {
+                let already_recorded = last.as_ref().is_some_and(|l| l.rung.is_solid());
+                if !already_recorded {
+                    next.push(hint!(
+                        "Solid landing: record it in mu3 before closing (or pass --record --close)";
+                        "land", "check", "--ws", &a.ws, &a.local_id, "--record", "--close"
+                    ));
+                } else {
+                    next.push(hint!(
+                        "Then close the unit";
+                        "unit", "state", "--ws", &a.ws, &a.local_id, "done"
+                    ));
+                }
+            }
+            _ if !check.remote_uncollected => {
                 next.push(hint!(
-                    "Solid landing: record it in mu3 before closing";
-                    "land", "record", "--ws", &a.ws, &a.local_id
+                    "Not landed yet: merge/squash onto the target ref, then attest the landed commit";
+                    "land", "record", "--ws", &a.ws, &a.local_id, "--landed-sha", "<sha>", "--landed-base-sha", "<sha>"
                 ));
             }
-            next.push(
-                hint!("Then close the unit"; "unit", "state", "--ws", &a.ws, &a.local_id, "done"),
-            );
+            _ => {}
         }
-        _ if !check.remote_uncollected => {
-            next.push(hint!(
-                "Not landed yet: merge/squash onto the target ref, then attest the landed commit";
-                "land", "record", "--ws", &a.ws, &a.local_id, "--landed-sha", "<sha>", "--landed-base-sha", "<sha>"
-            ));
-        }
-        _ => {}
     }
     ok(data, next)
 }
@@ -2104,6 +2476,392 @@ fn land_record(ctx: &Ctx, a: &LandRecordArgs) -> Result<Out> {
     ok(
         json!({ "landing": landing, "check": check, "solid": check.rung.is_solid() }),
         next,
+    )
+}
+
+// ===========================================================================
+// Managed worktrees (`mu3 wt`)
+// ===========================================================================
+
+/// Resolve `p` to an absolute path relative to the current working directory so `mu3`'s
+/// filesystem checks and `git -C <repo>` always operate on the exact same directory.
+fn abs_path(p: &Path) -> Result<PathBuf> {
+    if p.is_absolute() {
+        Ok(p.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(p))
+    }
+}
+
+/// Reject path separators, `.`/`..`, or absolute prefixes when embedding a workstream name
+/// or unit id as a single path segment under `<state>/worktrees/`.
+fn validate_wt_segment(label: &str, seg: &str) -> Result<()> {
+    let bad = seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains('/')
+        || seg.contains('\\')
+        || seg.contains('\0')
+        || Path::new(seg).is_absolute();
+    if bad {
+        return Err(guard(
+            "UNSAFE_WORKTREE_PATH",
+            format!("{label} '{seg}' cannot be used as a managed worktree path segment"),
+            json!({ "label": label, "value": seg }),
+        ));
+    }
+    Ok(())
+}
+
+fn managed_wt_root(ctx: &Ctx, ws_name: &str) -> Result<PathBuf> {
+    validate_wt_segment("workstream", ws_name)?;
+    let db_abs = abs_path(&ctx.db_path)?;
+    let base = db_abs.parent().unwrap_or_else(|| Path::new("."));
+    let wt_base = base.join("worktrees");
+    let root = wt_base.join(ws_name);
+    if !root.starts_with(&wt_base) {
+        return Err(guard(
+            "UNSAFE_WORKTREE_PATH",
+            format!("workstream '{ws_name}' escapes managed worktree root"),
+            json!({ "workstream": ws_name }),
+        ));
+    }
+    Ok(root)
+}
+
+fn managed_wt_path(ctx: &Ctx, ws_name: &str, local_id: &str) -> Result<PathBuf> {
+    validate_wt_segment("unit", local_id)?;
+    let root = managed_wt_root(ctx, ws_name)?;
+    let path = root.join(local_id);
+    if !path.starts_with(&root) {
+        return Err(guard(
+            "UNSAFE_WORKTREE_PATH",
+            format!("unit '{local_id}' escapes managed worktree root"),
+            json!({ "unit": local_id }),
+        ));
+    }
+    Ok(path)
+}
+
+/// A worktree at `observed_head` is safely removable for `u` iff:
+/// - `u` is `rejected` or `wontfix`, OR
+/// - `u.deliverable == Deliverable::None` and `u.status == Done`, OR
+/// - `observed_head` is already an ancestor of `ws.target_ref`, OR
+/// - `u`'s current run has a solid landing whose `source_sha` (or `landed_sha`) matches `observed_head`.
+fn unit_is_safely_removable(
+    conn: &Connection,
+    repo: &Path,
+    ws: &Workstream,
+    u: &Unit,
+    observed_head: &str,
+) -> Result<bool> {
+    if matches!(u.status, UnitStatus::Rejected | UnitStatus::Wontfix) {
+        return Ok(true);
+    }
+    if u.deliverable == Deliverable::None && u.status == UnitStatus::Done {
+        return Ok(true);
+    }
+    if git::is_ancestor(repo, observed_head, &ws.target_ref).unwrap_or(false) {
+        return Ok(true);
+    }
+    if let Some(cur_id) = u.current_run_id.as_deref() {
+        if let Some(l) = ops::landing_latest(conn, u.id, Some(cur_id))? {
+            if l.rung.is_solid()
+                && (l.source_sha.as_deref() == Some(observed_head)
+                    || l.landed_sha.as_deref() == Some(observed_head))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn wt_add(ctx: &Ctx, a: &WtAddArgs) -> Result<Out> {
+    let conn = &ctx.conn;
+    let ws = ops::ws_get(conn, &a.ws)?;
+    let unit = ops::unit_get(conn, &a.ws, &a.local_id)?;
+    let repo = ws_repo(&ws)?;
+    let wt_path = match &a.dir {
+        Some(p) => abs_path(p)?,
+        None => managed_wt_path(ctx, &ws.name, &unit.local_id)?,
+    };
+    let from_ref = a.from.as_deref().unwrap_or(&ws.base_ref);
+    let obs = git::worktree_add(&repo, &wt_path, from_ref)?;
+    let canonical = std::fs::canonicalize(&wt_path).unwrap_or(wt_path);
+    let path_str = path_string(&canonical);
+    let body = format!("worktree created for '{}' at {path_str}", unit.local_id);
+    let mut ev = NewEvent::new(EventKind::Log, &body);
+    ev.unit_local_id = Some(&unit.local_id);
+    ev.actor = "mu3";
+    ev.meta = json!({ "op": "wt_add", "path": path_str, "from_ref": from_ref });
+    ops::event_add(conn, &ws.name, &ev)?;
+    let hint_msg = if a.dir.is_some() {
+        format!("Reserve a work run, then pass `--worktree {path_str}` to `mu3 run bind`")
+    } else {
+        "Reserve a work run (`run bind` will pick up this managed worktree automatically)".into()
+    };
+    ok(
+        json!({
+            "unit": unit.local_id,
+            "worktree_path": path_str,
+            "from_ref": from_ref,
+            "head_sha": obs.head_sha,
+            "observed": obs,
+        }),
+        vec![hint!(
+            hint_msg;
+            "run", "reserve", "--ws", &ws.name, "--unit", &unit.local_id, "--kind", "work"
+        )],
+    )
+}
+
+fn wt_rm(ctx: &Ctx, a: &WtRmArgs) -> Result<Out> {
+    let conn = &ctx.conn;
+    let ws = ops::ws_get(conn, &a.ws)?;
+    let unit = ops::unit_get(conn, &a.ws, &a.local_id)?;
+    let repo = ws_repo(&ws)?;
+    if a.force && a.reason.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Err(guard(
+            "REASON_REQUIRED",
+            "`wt rm --force` requires a non-empty `--reason`",
+            json!({ "unit": unit.local_id }),
+        ));
+    }
+    let raw_wt_path = if let Some(p) = &a.path {
+        abs_path(p)?
+    } else if let Some(p) = ops::unit_latest_worktree(conn, unit.id, None, None)? {
+        abs_path(Path::new(&p))?
+    } else {
+        managed_wt_path(ctx, &ws.name, &unit.local_id)?
+    };
+    if !raw_wt_path.exists() {
+        return Err(Mu3Error::NotFound(format!(
+            "worktree {} does not exist",
+            raw_wt_path.display()
+        )));
+    }
+    let wt_path = std::fs::canonicalize(&raw_wt_path).unwrap_or(raw_wt_path);
+    if let Ok(main_wt) = git::main_worktree_path(&repo) {
+        if wt_path == main_wt {
+            return Err(guard(
+                "MAIN_WORKTREE",
+                format!(
+                    "refusing to remove the repository's main working tree {}",
+                    wt_path.display()
+                ),
+                json!({ "unit": unit.local_id, "path": path_string(&wt_path) }),
+            ));
+        }
+    }
+    if !a.force {
+        let obs = git::observe_worktree(&wt_path)?;
+        if obs.dirty {
+            return Err(guard(
+                "WORKTREE_DIRTY",
+                format!(
+                    "worktree {} has uncommitted or untracked changes (pass --force --reason to remove anyway)",
+                    wt_path.display()
+                ),
+                json!({
+                    "unit": unit.local_id,
+                    "path": path_string(&wt_path),
+                    "dirty_paths": obs.dirty_paths,
+                }),
+            ));
+        }
+        if !unit_is_safely_removable(conn, &repo, &ws, &unit, &obs.head_sha)? {
+            return Err(guard(
+                "WORKTREE_UNLANDED",
+                format!(
+                    "unit '{}' worktree HEAD {} is not landed or closed (pass --force --reason to remove anyway)",
+                    unit.local_id, obs.head_sha
+                ),
+                json!({
+                    "unit": unit.local_id,
+                    "status": unit.status,
+                    "head_sha": obs.head_sha,
+                    "path": path_string(&wt_path),
+                }),
+            ));
+        }
+    }
+    git::worktree_remove(&repo, &wt_path, a.force)?;
+    let path_str = path_string(&wt_path);
+    let body = format!("worktree removed for '{}' at {path_str}", unit.local_id);
+    let mut ev = NewEvent::new(EventKind::Log, &body);
+    ev.unit_local_id = Some(&unit.local_id);
+    ev.actor = "mu3";
+    ev.meta = json!({
+        "op": "wt_rm",
+        "path": path_str,
+        "forced": a.force,
+        "reason": a.reason,
+    });
+    ops::event_add(conn, &ws.name, &ev)?;
+    ok(
+        json!({
+            "unit": unit.local_id,
+            "worktree_path": path_str,
+            "removed": true,
+            "forced": a.force,
+            "reason": a.reason,
+        }),
+        vec![],
+    )
+}
+
+fn wt_prune(ctx: &Ctx, a: &WtPruneArgs) -> Result<Out> {
+    let conn = &ctx.conn;
+    let ws = ops::ws_get(conn, &a.ws)?;
+    let repo = ws_repo(&ws)?;
+    let main_wt = git::main_worktree_path(&repo).ok();
+    let managed_root_raw = managed_wt_root(ctx, &ws.name)?;
+    let managed_root = std::fs::canonicalize(&managed_root_raw).unwrap_or(managed_root_raw);
+    let units = ops::unit_list(conn, &ws.name, None)?;
+    let all_runs = ops::run_list(conn, &ws.name, &RunFilter::default())?;
+
+    // Collect every canonical path referenced by an in-flight run so we never delete an active tree.
+    let mut active_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    // Map canonical path -> all units referencing it (via runs or managed dir).
+    let mut owners: std::collections::HashMap<PathBuf, Vec<&Unit>> =
+        std::collections::HashMap::new();
+    let unit_by_id: std::collections::HashMap<i64, &Unit> =
+        units.iter().map(|u| (u.id, u)).collect();
+
+    for r in &all_runs {
+        if let Some(p_str) = r.worktree_path.as_deref() {
+            if let Ok(abs) = abs_path(Path::new(p_str)) {
+                let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
+                if r.status.is_blocking() {
+                    active_paths.insert(canon.clone());
+                }
+                if let Some(u) = r.unit_id.and_then(|id| unit_by_id.get(&id).copied()) {
+                    let list = owners.entry(canon).or_default();
+                    if !list.iter().any(|x| x.id == u.id) {
+                        list.push(u);
+                    }
+                }
+            }
+        }
+    }
+    for u in &units {
+        if let Ok(managed) = managed_wt_path(ctx, &ws.name, &u.local_id) {
+            if managed.is_dir() {
+                let canon = std::fs::canonicalize(&managed).unwrap_or(managed);
+                let list = owners.entry(canon).or_default();
+                if !list.iter().any(|x| x.id == u.id) {
+                    list.push(u);
+                }
+            }
+        }
+    }
+
+    let mut ordered_paths: Vec<PathBuf> = owners.keys().cloned().collect();
+    ordered_paths.sort();
+
+    let mut removed: Vec<Value> = Vec::new();
+    let mut skipped: Vec<Value> = Vec::new();
+
+    for canon in ordered_paths {
+        if !canon.exists() {
+            continue;
+        }
+        let path_owners = &owners[&canon];
+        let primary_unit = path_owners[0].local_id.as_str();
+
+        if main_wt.as_ref().is_some_and(|m| m == &canon) {
+            skipped.push(json!({
+                "unit": primary_unit,
+                "path": path_string(&canon),
+                "reason": "main_worktree",
+            }));
+            continue;
+        }
+        if !canon.starts_with(&managed_root) {
+            skipped.push(json!({
+                "unit": primary_unit,
+                "path": path_string(&canon),
+                "reason": "unmanaged_path",
+            }));
+            continue;
+        }
+        if active_paths.contains(&canon) {
+            skipped.push(json!({
+                "unit": primary_unit,
+                "path": path_string(&canon),
+                "reason": "in_flight_run",
+            }));
+            continue;
+        }
+        let obs = match git::observe_worktree(&canon) {
+            Ok(o) => o,
+            Err(e) => {
+                skipped.push(json!({
+                    "unit": primary_unit,
+                    "path": path_string(&canon),
+                    "reason": format!("unobservable: {e}"),
+                }));
+                continue;
+            }
+        };
+        if obs.dirty {
+            skipped.push(json!({
+                "unit": primary_unit,
+                "path": path_string(&canon),
+                "reason": "dirty",
+                "dirty_paths": obs.dirty_paths,
+            }));
+            continue;
+        }
+        let mut blocking_owner: Option<&str> = None;
+        for u in path_owners {
+            if !unit_is_safely_removable(conn, &repo, &ws, u, &obs.head_sha)? {
+                blocking_owner = Some(u.local_id.as_str());
+                break;
+            }
+        }
+        if let Some(blocker) = blocking_owner {
+            skipped.push(json!({
+                "unit": blocker,
+                "path": path_string(&canon),
+                "reason": "unlanded",
+            }));
+            continue;
+        }
+        if !a.dry_run {
+            if let Err(e) = git::worktree_remove(&repo, &canon, false) {
+                skipped.push(json!({
+                    "unit": primary_unit,
+                    "path": path_string(&canon),
+                    "reason": format!("remove_failed: {e}"),
+                }));
+                continue;
+            }
+            let path_str = path_string(&canon);
+            let body = format!("worktree pruned for '{primary_unit}' at {path_str}");
+            let mut ev = NewEvent::new(EventKind::Log, &body);
+            ev.unit_local_id = Some(primary_unit);
+            ev.actor = "mu3";
+            ev.meta = json!({ "op": "wt_prune", "path": path_str });
+            ops::event_add(conn, &ws.name, &ev)?;
+        }
+        removed.push(json!({
+            "unit": primary_unit,
+            "path": path_string(&canon),
+        }));
+    }
+    if !a.dry_run {
+        let _ = git::worktree_prune(&repo);
+    }
+    ok(
+        json!({
+            "workstream": ws.name,
+            "dry_run": a.dry_run,
+            "removed": removed,
+            "skipped": skipped,
+        }),
+        vec![],
     )
 }
 
@@ -2667,13 +3425,113 @@ fn next_cmd(ctx: &Ctx, a: &NextArgs) -> Result<Out> {
 }
 
 fn status_cmd(ctx: &Ctx, a: &StatusArgs) -> Result<Out> {
-    let mut snap = ops::status_snapshot(&ctx.conn, &a.ws)?;
-    let items = ops::next_queue(&ctx.conn, Some(&a.ws))?;
-    let next: Vec<NextHint> = items.iter().take(20).map(|i| i.hint.clone()).collect();
-    if let Value::Object(m) = &mut snap {
-        m.insert("next_items".into(), json!(items));
+    // Wrap all status reads in one DEFERRED read transaction so WAL snapshots stay consistent
+    // between `next_queue`, `status_overview`, and `status_snapshot`.
+    let tx = ctx.conn.unchecked_transaction()?;
+    let items = ops::next_queue(&tx, Some(&a.ws))?;
+    let (overview, counts) = ops::status_overview(&tx, &a.ws, items.len())?;
+
+    let add_drilldown_hints =
+        |next: &mut Vec<NextHint>, included: &std::collections::HashSet<StatusSection>| {
+            if !included.contains(&StatusSection::Runs)
+                && counts["runs_total"].as_u64().unwrap_or(0) > 0
+            {
+                next.push(hint!(
+                    "Fetch full run history";
+                    "status", "--ws", &a.ws, "--section", "runs"
+                ));
+            }
+            if !included.contains(&StatusSection::Dag) && counts["edges"].as_u64().unwrap_or(0) > 0
+            {
+                next.push(hint!(
+                    "Fetch DAG edges for visualization";
+                    "status", "--ws", &a.ws, "--section", "dag"
+                ));
+            }
+            if !included.contains(&StatusSection::Waves)
+                && counts["open_waves"].as_u64().unwrap_or(0) > 0
+            {
+                next.push(hint!(
+                    "Fetch open waves awaiting disposition";
+                    "status", "--ws", &a.ws, "--section", "waves"
+                ));
+            }
+            if !included.contains(&StatusSection::Human)
+                && counts["human_needed"].as_u64().unwrap_or(0) > 0
+            {
+                next.push(hint!(
+                    "Fetch pending human_needed items";
+                    "status", "--ws", &a.ws, "--section", "human"
+                ));
+            }
+            if !included.contains(&StatusSection::Next) && !items.is_empty() {
+                next.push(hint!(
+                    "Fetch full prioritized action queue";
+                    "status", "--ws", &a.ws, "--section", "next"
+                ));
+            }
+            next.push(hint!(
+                "Fetch aggregated review/model/landing stats";
+                "ws", "stats", &a.ws
+            ));
+        };
+
+    if a.section.is_empty() {
+        let mut next: Vec<NextHint> = items.iter().take(5).map(|i| i.hint.clone()).collect();
+        let included =
+            std::collections::HashSet::from([StatusSection::Summary, StatusSection::Units]);
+        add_drilldown_hints(&mut next, &included);
+        return ok(overview, next);
     }
-    ok(snap, next)
+
+    let requested: std::collections::HashSet<StatusSection> = a.section.iter().copied().collect();
+    if requested.contains(&StatusSection::All) {
+        let mut snap = ops::status_snapshot(&tx, &a.ws)?;
+        if let Value::Object(m) = &mut snap {
+            m.insert("counts".into(), counts);
+            m.insert("next_items".into(), json!(items));
+        }
+        let next: Vec<NextHint> = items.iter().take(20).map(|i| i.hint.clone()).collect();
+        return ok(snap, next);
+    }
+
+    let snap = ops::status_snapshot(&tx, &a.ws)?;
+    let mut out = Map::new();
+    out.insert("workstream".into(), overview["workstream"].clone());
+    out.insert("counts".into(), counts.clone());
+    out.insert(
+        "requested_sections".into(),
+        json!(a
+            .section
+            .iter()
+            .map(StatusSection::as_str)
+            .collect::<Vec<_>>()),
+    );
+    if requested.contains(&StatusSection::Summary) {
+        out.insert("sections".into(), overview["sections"].clone());
+    }
+    if requested.contains(&StatusSection::Units) {
+        out.insert("units".into(), overview["units"].clone());
+    }
+    if requested.contains(&StatusSection::Dag) {
+        out.insert("units".into(), overview["units"].clone());
+        out.insert("edges".into(), snap["edges"].clone());
+    }
+    if requested.contains(&StatusSection::Runs) {
+        out.insert("runs".into(), snap["runs"].clone());
+    }
+    if requested.contains(&StatusSection::Waves) {
+        out.insert("open_waves".into(), snap["open_waves"].clone());
+    }
+    if requested.contains(&StatusSection::Human) {
+        out.insert("human_needed".into(), snap["human_needed"].clone());
+    }
+    if requested.contains(&StatusSection::Next) {
+        out.insert("next_items".into(), json!(items));
+    }
+    let mut next = Vec::new();
+    add_drilldown_hints(&mut next, &requested);
+    ok(Value::Object(out), next)
 }
 
 fn sql_cmd(ctx: &Ctx, a: &SqlArgs) -> Result<Out> {

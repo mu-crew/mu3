@@ -814,6 +814,34 @@ pub fn unit_add(
     deliverable: Option<Deliverable>,
     target_placement: Option<&str>,
 ) -> Result<Unit> {
+    let (unit, _) = unit_add_with_edges(
+        conn,
+        ws_name,
+        local_id,
+        title,
+        kind,
+        deliverable,
+        target_placement,
+        &[],
+        &[],
+    )?;
+    Ok(unit)
+}
+
+/// Atomically adds a unit plus optional `--after` (`blocker -> new`) and `--before`
+/// (`new -> blocked`) edges in a single `BEGIN IMMEDIATE` transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn unit_add_with_edges(
+    conn: &Connection,
+    ws_name: &str,
+    local_id: &str,
+    title: &str,
+    kind: UnitKind,
+    deliverable: Option<Deliverable>,
+    target_placement: Option<&str>,
+    after: &[String],
+    before: &[String],
+) -> Result<(Unit, Vec<EdgeOutcome>)> {
     let local_id = local_id.trim();
     if local_id.is_empty()
         || local_id
@@ -859,8 +887,15 @@ pub fn unit_add(
         params![ws.id, local_id, title, kind.as_str(), deliverable.as_str(), target_placement, now],
     )?;
     let unit = unit_by_id(&tx, tx.last_insert_rowid())?;
+    let mut edges = Vec::with_capacity(after.len() + before.len());
+    for blocker in after {
+        edges.push(add_edge_in_tx(&tx, &ws, blocker, &unit.local_id, false)?);
+    }
+    for blocked in before {
+        edges.push(add_edge_in_tx(&tx, &ws, &unit.local_id, blocked, false)?);
+    }
     tx.commit()?;
-    Ok(unit)
+    Ok((unit, edges))
 }
 
 pub fn unit_get(conn: &Connection, ws_name: &str, local_id: &str) -> Result<Unit> {
@@ -984,19 +1019,15 @@ pub struct EdgeOutcome {
     pub reopened: bool,
 }
 
-/// Adds `blocker -> blocked` (`blocked` waits for `blocker`).
-pub fn unit_edge(
-    conn: &Connection,
-    ws_name: &str,
+fn add_edge_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    ws: &Workstream,
     blocker_local_id: &str,
     blocked_local_id: &str,
     reopen: bool,
 ) -> Result<EdgeOutcome> {
-    let tx = begin(conn)?;
-    let ws = ws_get(&tx, ws_name)?;
-    require_ws_open(&ws)?;
-    let blocker = unit_by_local(&tx, ws.id, blocker_local_id)?;
-    let blocked = unit_by_local(&tx, ws.id, blocked_local_id)?;
+    let blocker = unit_by_local(tx, ws.id, blocker_local_id)?;
+    let blocked = unit_by_local(tx, ws.id, blocked_local_id)?;
     if blocker.id == blocked.id {
         return Err(refuse(
             "EDGE_SELF_LOOP",
@@ -1065,7 +1096,7 @@ pub fn unit_edge(
                 json!({ "unit": blocked.local_id, "blocker": blocker.local_id }),
             ));
         }
-        let deps = done_dependents(&tx, blocked.id)?;
+        let deps = done_dependents(tx, blocked.id)?;
         if !deps.is_empty() {
             return Err(refuse_dependent_done(&blocked, deps));
         }
@@ -1074,7 +1105,7 @@ pub fn unit_edge(
             params![blocked.id, now_utc()],
         )?;
         log_mutation(
-            &tx,
+            tx,
             ws.id,
             Some(blocked.id),
             None,
@@ -1090,13 +1121,28 @@ pub fn unit_edge(
         "INSERT INTO edges (workstream_id, blocker_id, blocked_id) VALUES (?1, ?2, ?3)",
         params![ws.id, blocker.id, blocked.id],
     )?;
-    tx.commit()?;
     Ok(EdgeOutcome {
         blocker: blocker.local_id,
         blocked: blocked.local_id,
         created: true,
         reopened,
     })
+}
+
+/// Adds `blocker -> blocked` (`blocked` waits for `blocker`).
+pub fn unit_edge(
+    conn: &Connection,
+    ws_name: &str,
+    blocker_local_id: &str,
+    blocked_local_id: &str,
+    reopen: bool,
+) -> Result<EdgeOutcome> {
+    let tx = begin(conn)?;
+    let ws = ws_get(&tx, ws_name)?;
+    require_ws_open(&ws)?;
+    let outcome = add_edge_in_tx(&tx, &ws, blocker_local_id, blocked_local_id, reopen)?;
+    tx.commit()?;
+    Ok(outcome)
 }
 
 pub fn unit_unedge(
@@ -1915,6 +1961,121 @@ pub fn run_settle(conn: &Connection, run_id: &str, s: &RunSettle<'_>) -> Result<
     Ok(run)
 }
 
+/// Most recent non-null `worktree_path` recorded on a local `work` run for `unit_id`
+/// (excluding dropped/deferred arms and unrelated waves) for auto-carrying `--worktree`.
+pub fn unit_latest_worktree(
+    conn: &Connection,
+    unit_id: i64,
+    exclude_run_id: Option<&str>,
+    wave: Option<&str>,
+) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT worktree_path FROM runs
+         WHERE unit_id = ?1
+           AND kind = 'work'
+           AND placement = 'local'
+           AND worktree_path IS NOT NULL
+           AND (disposition IS NULL OR disposition = 'kept')
+           AND (?2 IS NULL OR id <> ?2)
+           AND ((?3 IS NOT NULL AND wave = ?3)
+                OR (?3 IS NULL AND (wave IS NULL OR disposition = 'kept')))
+         ORDER BY rowid DESC LIMIT 1",
+        params![unit_id, exclude_run_id, wave],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Re-observe a settled `work` run after an orchestrator-applied small fix in its worktree.
+/// Keeps `base_sha` immutable, enforces the code-unit non-empty-diff invariant, updates
+/// `head_sha` (and `branch`), and logs an audit event.
+pub fn run_reobserve(
+    conn: &Connection,
+    run_id: &str,
+    head_sha: &str,
+    branch: Option<&str>,
+    has_non_empty_diff: Option<bool>,
+) -> Result<(Run, Option<String>)> {
+    let tx = begin(conn)?;
+    let (ws, unit, run) = load_run_ctx(&tx, run_id, "run reobserve")?;
+    if run.kind != RunKind::Work {
+        return Err(refuse(
+            "REOBSERVE_NOT_WORK",
+            format!(
+                "only work runs can be reobserved (run {run_id} is {})",
+                run.kind
+            ),
+            json!({ "run": run_id, "kind": run.kind }),
+        ));
+    }
+    if run.status != RunStatus::Done {
+        return Err(refuse(
+            "RUN_NOT_DONE",
+            format!(
+                "only settled done work runs can be reobserved (run {run_id} is {})",
+                run.status
+            ),
+            json!({ "run": run_id, "status": run.status }),
+        ));
+    }
+    if let Some(u) = &unit {
+        if u.deliverable == Deliverable::Code {
+            match has_non_empty_diff {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(refuse(
+                        "EMPTY_DIFF",
+                        format!(
+                            "reobserving work run {run_id} on code unit '{}' would leave an empty diff against base_sha",
+                            u.local_id
+                        ),
+                        json!({
+                            "run": run_id,
+                            "unit": u.local_id,
+                            "base_sha": run.base_sha,
+                            "head_sha": head_sha,
+                        }),
+                    ));
+                }
+                None => {
+                    return Err(refuse(
+                        "DIFF_UNVERIFIED",
+                        format!(
+                            "reobserving work run {run_id} on code unit '{}' requires a non-empty-diff check",
+                            u.local_id
+                        ),
+                        json!({ "run": run_id, "unit": u.local_id }),
+                    ));
+                }
+            }
+        }
+    }
+    let prev = run.head_sha.clone();
+    tx.execute(
+        "UPDATE runs SET head_sha = ?2, branch = COALESCE(?3, branch)
+         WHERE id = ?1",
+        params![run_id, head_sha, branch],
+    )?;
+    log_event(
+        &tx,
+        ws.id,
+        run.unit_id,
+        Some(run_id),
+        EventKind::Log,
+        "mu3",
+        &format!(
+            "run {run_id} reobserved head_sha {} -> {head_sha}",
+            prev.as_deref().unwrap_or("<none>")
+        ),
+        &json!({ "op": "run_reobserve", "previous_head_sha": prev, "head_sha": head_sha }),
+        None,
+    )?;
+    let updated = require_run(&tx, run_id)?;
+    tx.commit()?;
+    Ok((updated, prev))
+}
+
 /// Records a disposition for a `work|explore` run.
 ///
 /// Callers run any worktree-cleanliness checks (`WORKTREE_GONE`,
@@ -2070,6 +2231,40 @@ pub fn landing_record(conn: &Connection, input: &LandingInput<'_>) -> Result<Lan
         ));
     };
     let ws = ws_by_id(&tx, run.workstream_id)?;
+    if let Some(expected_source) = input.source_sha {
+        if let Some(actual_head) = run.head_sha.as_deref() {
+            if actual_head != expected_source {
+                return Err(refuse(
+                    "HEAD_MISMATCH",
+                    format!(
+                        "run {} head_sha changed concurrently ({expected_source} -> {actual_head}); re-run `land check`",
+                        run.id
+                    ),
+                    json!({
+                        "run": run.id,
+                        "verified_source_sha": expected_source,
+                        "current_head_sha": actual_head,
+                    }),
+                ));
+            }
+        }
+    }
+    let resolved_base = input.base_sha.map(str::to_string).or(run.base_sha.clone());
+    let resolved_source = input
+        .source_sha
+        .map(str::to_string)
+        .or(run.head_sha.clone());
+    if let Some(prev) = landing_latest(&tx, unit_id, Some(&run.id))? {
+        if prev.rung == input.rung
+            && prev.target_ref == ws.target_ref
+            && prev.source_sha == resolved_source
+            && prev.landed_base_sha.as_deref() == input.landed_base_sha
+            && prev.landed_sha.as_deref() == input.landed_sha
+        {
+            tx.commit()?;
+            return Ok(prev);
+        }
+    }
     tx.execute(
         "INSERT INTO landings (workstream_id, unit_id, run_id, target_ref, base_sha, source_sha, landed_base_sha, landed_sha, rung, verified_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -2078,8 +2273,8 @@ pub fn landing_record(conn: &Connection, input: &LandingInput<'_>) -> Result<Lan
             unit_id,
             run.id,
             ws.target_ref,
-            input.base_sha.map(str::to_string).or(run.base_sha.clone()),
-            input.source_sha.map(str::to_string).or(run.head_sha.clone()),
+            resolved_base,
+            resolved_source,
             input.landed_base_sha,
             input.landed_sha,
             input.rung.as_str(),
@@ -2857,7 +3052,344 @@ pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextIt
 
 type WaveKey = (Option<i64>, String);
 
-/// Full structured snapshot of one workstream (for visuals).
+/// Sections selectable via `mu3 status --section <name>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusSection {
+    Summary,
+    Units,
+    Dag,
+    Runs,
+    Waves,
+    Human,
+    Next,
+    All,
+}
+
+impl StatusSection {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "summary" => Some(Self::Summary),
+            "units" => Some(Self::Units),
+            "dag" => Some(Self::Dag),
+            "runs" => Some(Self::Runs),
+            "waves" => Some(Self::Waves),
+            "human" => Some(Self::Human),
+            "next" => Some(Self::Next),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Units => "units",
+            Self::Dag => "dag",
+            Self::Runs => "runs",
+            Self::Waves => "waves",
+            Self::Human => "human",
+            Self::Next => "next",
+            Self::All => "all",
+        }
+    }
+}
+
+/// Pre-aggregated workstream metrics (review rounds, first-pass rate, model breakdown, landings).
+pub fn ws_stats(conn: &Connection, ws_name: &str) -> Result<Value> {
+    let ws = ws_get(conn, ws_name)?;
+    let units = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {UNIT_COLS} FROM units WHERE workstream_id = ?1 ORDER BY id"
+        ))?;
+        qall(&mut stmt, [ws.id], unit_row)?
+    };
+    let runs = run_list(conn, ws_name, &RunFilter::default())?;
+    let local_by_id: HashMap<i64, &str> =
+        units.iter().map(|u| (u.id, u.local_id.as_str())).collect();
+
+    let mut units_by_status: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut units_by_kind: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut code_units = 0usize;
+    let mut solid_units = 0usize;
+    for u in &units {
+        let sc = units_by_status
+            .entry(u.status.as_str().to_string())
+            .or_insert_with(|| json!(0));
+        *sc = json!(sc.as_u64().unwrap_or(0) + 1);
+        let kc = units_by_kind
+            .entry(u.kind.as_str().to_string())
+            .or_insert_with(|| json!(0));
+        *kc = json!(kc.as_u64().unwrap_or(0) + 1);
+        if u.deliverable == Deliverable::Code {
+            code_units += 1;
+            if let Some(cur_id) = u.current_run_id.as_deref() {
+                let cur_head = runs
+                    .iter()
+                    .find(|r| r.id == cur_id)
+                    .and_then(|r| r.head_sha.as_deref());
+                if landing_latest(conn, u.id, Some(cur_id))?
+                    .is_some_and(|l| l.rung.is_solid() && l.source_sha.as_deref() == cur_head)
+                {
+                    solid_units += 1;
+                }
+            }
+        }
+    }
+
+    let mut runs_by_kind: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut runs_by_status: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut review_total = 0usize;
+    let mut unit_review_total = 0usize;
+    let mut review_pass = 0usize;
+    let mut review_fail = 0usize;
+    // Per-unit ordered review verdicts for first-pass rate & round counts.
+    let mut unit_reviews: HashMap<&str, Vec<Option<Verdict>>> = HashMap::new();
+    type KindCounts = HashMap<&'static str, usize>;
+    // (provider, model) -> (total, by_kind)
+    let mut model_counts: HashMap<(String, String), (usize, KindCounts)> = HashMap::new();
+
+    for r in &runs {
+        let kc = runs_by_kind
+            .entry(r.kind.as_str().to_string())
+            .or_insert_with(|| json!(0));
+        *kc = json!(kc.as_u64().unwrap_or(0) + 1);
+        let sc = runs_by_status
+            .entry(r.status.as_str().to_string())
+            .or_insert_with(|| json!(0));
+        *sc = json!(sc.as_u64().unwrap_or(0) + 1);
+
+        if r.kind == RunKind::Review && r.status == RunStatus::Done {
+            review_total += 1;
+            match r.verdict {
+                Some(Verdict::Pass) => review_pass += 1,
+                Some(Verdict::Fail) => review_fail += 1,
+                _ => {}
+            }
+            if let Some(lid) = r.unit_id.and_then(|id| local_by_id.get(&id).copied()) {
+                unit_review_total += 1;
+                unit_reviews.entry(lid).or_default().push(r.verdict);
+            }
+        }
+
+        let prov = r.provider.clone().unwrap_or_else(|| "unknown".into());
+        let model = r.model.clone().unwrap_or_else(|| "unknown".into());
+        let entry = model_counts
+            .entry((prov, model))
+            .or_insert_with(|| (0, HashMap::new()));
+        entry.0 += 1;
+        *entry.1.entry(r.kind.as_str()).or_insert(0) += 1;
+    }
+
+    let units_reviewed = unit_reviews.len();
+    let first_pass_units = unit_reviews
+        .values()
+        .filter(|vs| vs.first() == Some(&Some(Verdict::Pass)))
+        .count();
+    let first_pass_rate = if units_reviewed > 0 {
+        Some((first_pass_units as f64) / (units_reviewed as f64))
+    } else {
+        None
+    };
+    let avg_rounds = if units_reviewed > 0 {
+        Some((unit_review_total as f64) / (units_reviewed as f64))
+    } else {
+        None
+    };
+    let mut rounds_by_unit: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut unit_keys: Vec<&str> = unit_reviews.keys().copied().collect();
+    unit_keys.sort_unstable();
+    for k in unit_keys {
+        rounds_by_unit.insert(k.to_string(), json!(unit_reviews[k].len()));
+    }
+
+    let mut models_vec: Vec<_> = model_counts.into_iter().collect();
+    models_vec.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
+    let models_json: Vec<Value> = models_vec
+        .into_iter()
+        .map(|((provider, model), (total, by_kind))| {
+            json!({
+                "provider": provider,
+                "model": model,
+                "runs": total,
+                "by_kind": by_kind,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "workstream": {
+            "name": ws.name,
+            "status": ws.status,
+            "repo": ws.repo,
+            "base_ref": ws.base_ref,
+            "target_ref": ws.target_ref,
+        },
+        "units": {
+            "total": units.len(),
+            "by_status": units_by_status,
+            "by_kind": units_by_kind,
+        },
+        "runs": {
+            "total": runs.len(),
+            "by_kind": runs_by_kind,
+            "by_status": runs_by_status,
+        },
+        "reviews": {
+            "total": review_total,
+            "pass": review_pass,
+            "fail": review_fail,
+            "units_reviewed": units_reviewed,
+            "first_pass_units": first_pass_units,
+            "first_pass_rate": first_pass_rate,
+            "avg_rounds_per_unit": avg_rounds,
+            "rounds_by_unit": rounds_by_unit,
+        },
+        "landings": {
+            "code_units": code_units,
+            "solid_units": solid_units,
+        },
+        "models": models_json,
+    }))
+}
+
+/// Compact progressive-disclosure overview + section counts (default `mu3 status`).
+pub fn status_overview(
+    conn: &Connection,
+    ws_name: &str,
+    next_items_count: usize,
+) -> Result<(Value, Value)> {
+    let ws = ws_get(conn, ws_name)?;
+    let units = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {UNIT_COLS} FROM units WHERE workstream_id = ?1 ORDER BY id"
+        ))?;
+        qall(&mut stmt, [ws.id], unit_row)?
+    };
+    let edges = edge_views(conn, ws.id)?;
+    let mut blockers: HashMap<&str, Vec<&str>> = HashMap::new();
+    for e in &edges {
+        blockers
+            .entry(e.blocked.as_str())
+            .or_default()
+            .push(e.blocker.as_str());
+    }
+    let runs = run_list(conn, ws_name, &RunFilter::default())?;
+    let mut latest_work: HashMap<i64, &Run> = HashMap::new();
+    let mut latest_review: HashMap<i64, &Run> = HashMap::new();
+    let mut in_flight = 0usize;
+    let mut open_waves_set: HashSet<(Option<i64>, &str)> = HashSet::new();
+    for r in &runs {
+        if r.status.is_blocking() {
+            in_flight += 1;
+        }
+        if let Some(uid) = r.unit_id {
+            match r.kind {
+                RunKind::Work => {
+                    latest_work.insert(uid, r);
+                }
+                RunKind::Review => {
+                    latest_review.insert(uid, r);
+                }
+                _ => {}
+            }
+        }
+        if matches!(r.kind, RunKind::Work | RunKind::Explore) {
+            if let Some(w) = r.wave.as_deref() {
+                if r.status.is_blocking()
+                    || (r.status == RunStatus::Done && r.disposition.is_none())
+                {
+                    open_waves_set.insert((r.unit_id, w));
+                }
+            }
+        }
+    }
+
+    let human_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM events e WHERE workstream_id = ?1 AND kind = 'human_needed'
+           AND NOT EXISTS (SELECT 1 FROM events r WHERE r.kind = 'human_resolved' AND r.ref_seq = e.seq)",
+        [ws.id],
+        |r| r.get(0),
+    )?;
+
+    let mut units_by_status: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut compact_units: Vec<Value> = Vec::with_capacity(units.len());
+    for u in &units {
+        let sc = units_by_status
+            .entry(u.status.as_str().to_string())
+            .or_insert_with(|| json!(0));
+        *sc = json!(sc.as_u64().unwrap_or(0) + 1);
+
+        let landing = landing_latest(conn, u.id, None)?;
+        let lw = latest_work.get(&u.id).map(|r| {
+            json!({
+                "id": r.id,
+                "status": r.status,
+                "head_sha": r.head_sha,
+                "worktree_path": r.worktree_path,
+            })
+        });
+        let lr = latest_review.get(&u.id).map(|r| {
+            json!({
+                "id": r.id,
+                "status": r.status,
+                "verdict": r.verdict,
+                "subject_sha": r.subject_sha,
+            })
+        });
+        let ll = landing.as_ref().map(|l| {
+            json!({
+                "rung": l.rung,
+                "solid": l.rung.is_solid(),
+                "source_sha": l.source_sha,
+            })
+        });
+        compact_units.push(json!({
+            "local_id": u.local_id,
+            "title": u.title,
+            "kind": u.kind,
+            "deliverable": u.deliverable,
+            "status": u.status,
+            "blockers": blockers.get(u.local_id.as_str()).cloned().unwrap_or_default(),
+            "latest_work": lw,
+            "latest_review": lr,
+            "latest_landing": ll,
+        }));
+    }
+
+    let counts = json!({
+        "units_total": units.len(),
+        "units_by_status": units_by_status,
+        "edges": edges.len(),
+        "runs_total": runs.len(),
+        "runs_in_flight": in_flight,
+        "open_waves": open_waves_set.len(),
+        "human_needed": human_count,
+        "next_items": next_items_count,
+    });
+
+    let overview = json!({
+        "workstream": {
+            "name": ws.name,
+            "status": ws.status,
+            "repo": ws.repo,
+            "base_ref": ws.base_ref,
+            "target_ref": ws.target_ref,
+        },
+        "counts": counts,
+        "units": compact_units,
+        "sections": {
+            "dag": { "edges": edges.len() },
+            "runs": { "total": runs.len(), "in_flight": in_flight },
+            "waves": { "open": open_waves_set.len() },
+            "human": { "open": human_count },
+            "next": { "items": next_items_count },
+        },
+    });
+    Ok((overview, counts))
+}
+
+/// Full structured snapshot of one workstream (used by `status --section all` and tests).
 pub fn status_snapshot(conn: &Connection, ws_name: &str) -> Result<Value> {
     let ws = ws_get(conn, ws_name)?;
     let units = {
