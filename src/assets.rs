@@ -86,6 +86,10 @@ pub const SKILL_FILES: &[Asset] = &[
 /// `mu3-*.md` slash prompts, relative to a harness prompts dir.
 pub const PROMPT_FILES: &[Asset] = &[
     Asset {
+        rel: "mu3-cleanup.md",
+        content: include_str!("../prompts/mu3-cleanup.md"),
+    },
+    Asset {
         rel: "mu3-debug.md",
         content: include_str!("../prompts/mu3-debug.md"),
     },

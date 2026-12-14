@@ -1,6 +1,6 @@
 # Slash prompts and recipes
 
-`mu3 init` installs the embedded Agent Skill (`skills/mu3/` into `~/.agents/skills/mu3` and detected harness skill dirs) and all 12 slash prompts (`prompts/mu3-*.md`): native slash files for `pi`, `claude`, and `codex`; on **Grok** and **Muse**, each prompt is also a user-invoked skill (`~/.grok/skills/mu3-<name>/SKILL.md`, `~/.muse/skills/mu3-<name>/SKILL.md`) with `disable-model-invocation`, matching terminal `mu`'s Grok pattern. `mu3 doctor` verifies the shared skill and, for every harness whose config directory exists, those harness-specific copies and prompts.
+`mu3 init` installs the embedded Agent Skill (`skills/mu3/` into `~/.agents/skills/mu3` and detected harness skill dirs) and all 13 slash prompts (`prompts/mu3-*.md`): native slash files for `pi`, `claude`, and `codex`; on **Grok** and **Muse**, each prompt is also a user-invoked skill (`~/.grok/skills/mu3-<name>/SKILL.md`, `~/.muse/skills/mu3-<name>/SKILL.md`) with `disable-model-invocation`, matching terminal `mu`'s Grok pattern. `mu3 doctor` verifies the shared skill and, for every harness whose config directory exists, those harness-specific copies and prompts.
 
 ## Slash prompts
 
@@ -18,6 +18,7 @@
 | `/mu3-split` | Plan subtasks (DAG) or a wave, preview, then launch |
 | `/mu3-join` | Side-by-side wave/finding triage with a **Copy reply** handoff |
 | `/mu3-land` | 4-rung landing ladder and Close Guard checklist |
+| `/mu3-cleanup` | Post-workstream teardown (worktrees, `/tmp` scratch, caches, remote workspaces, refs, T3 state) |
 
 ## Skill & recipes
 

@@ -107,5 +107,5 @@ Run `mu3 guide` for the full CLI cheat sheet (all verbs, flags, exit codes, and 
 
 `/mu3-ultracode` full DAG + gates · `/mu3-review` review/audit panel + refute ·
 `/mu3-debug` hypotheses · `/mu3-research` cited claims · `/mu3-tournament` wave judged ·
-`/mu3-sweep` one unit per site · `/mu3-until` loop to a check ·
+`/mu3-sweep` one unit per site · `/mu3-until` loop to a check · `/mu3-cleanup` teardown ·
 visuals: `/mu3-status` `/mu3-next` `/mu3-split` `/mu3-join` `/mu3-land`.
