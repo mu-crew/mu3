@@ -72,7 +72,7 @@ pub(crate) fn ws_show(ctx: &Ctx, a: &WsNameArgs) -> Result<Out> {
     ok(
         json!({ "workstream": ws, "units": units, "edges": edges, "unit_counts": counts }),
         vec![
-            hint!("Full structured snapshot"; "status", "--ws", &ws.name),
+            hint!("Compact status overview"; "status", "--ws", &ws.name),
             hint!("Attention queue"; "next", "--ws", &ws.name),
         ],
     )

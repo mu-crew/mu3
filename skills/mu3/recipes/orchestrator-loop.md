@@ -19,7 +19,7 @@ Put the criteria, stop rule and concurrency ceiling (`CONCURRENCY: 4`) in the go
 
 1. `mu3 next --ws <ws>`; for a compact overview `mu3 status --ws <ws>` (add `--section all` for the full snapshot).
 2. **Dispatch** every `ready_unit` up to the ceiling. Per unit:
-   1. `mu3 run reserve --ws <ws> --unit <id> --harness <h> --model <m>` → `run.id`.
+   1. `mu3 run reserve --ws <ws> --unit <id> --harness <h> --model <m>` → `data.run.id`.
    2. `delegate_task`: `task` = [brief](brief.md), `clientRequestId = run.id`,
       `isolation: "worktree"` (or `"shared"` for read-only `review`/`refute`),
       `role: "implementation"|"review"|"research"`, `target` with `options` as an object per
@@ -30,7 +30,7 @@ Put the criteria, stop rule and concurrency ceiling (`CONCURRENCY: 4`) in the go
    - bad: `--status failed --summary "<why>"`, then re-brief a new run (new `run reserve`)
    - needs a human: `mu3 log add --kind human_needed`, continue other work.
 4. **Gate** each shipping unit with [adversarial-review](adversarial-review.md).
-5. **Land**: [merge](merge.md) → `mu3 land check` → `mu3 unit state <id> done`.
+5. **Land**: [merge](merge.md) → `mu3 land check --ws <ws> <id> --record --close` (or `land record` + `unit state <id> done` for squashed/attested landings).
 6. Back to 1. Close with `mu3 ws close <ws>` once the stop rule holds
    (`--dry-run` first; the Close Guard names what is missing), then run [cleanup](cleanup.md).
 

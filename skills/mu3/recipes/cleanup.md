@@ -14,13 +14,18 @@ Lean into **T3 Code**'s native tools first; `mu3` cleans up only what it owns.
   `unlink_pull_requests({ states: ["merged", "closed"] })` if asked to tidy PR links, and
   `t3_preview_close` on any preview tab you opened for checks.
 - **Worktrees:** run `t3_worktree_list` to audit remaining checkouts and branches. Leave
-  T3-owned delegate worktrees to T3 Code; remove only worktrees/branches you created manually
-  (e.g. external-sandbox fallback: `git worktree remove <path>` + `git branch -d <branch>`).
+  T3-owned delegate worktrees to T3 Code; remove managed `mu3 wt` checkouts with
+  `mu3 wt prune --ws <ws>` below, and remove any manual external-sandbox worktrees/branches
+  you created directly (`git worktree remove <path>` + `git branch -d <branch>`).
 - **Threads:** if the user asks to settle or archive finished threads (including this one),
   call `t3_thread_organize`.
 
 ## 2. `mu3` & remote teardown
 
+- **Prune managed worktrees** (refuses dirty or unlanded trees automatically):
+  ```bash
+  mu3 wt prune --ws <ws>
+  ```
 - **Archive the closed workstream** so it leaves default `mu3 ws list` and `mu3 next` (the
   SQLite audit trail stays intact and reversible via `mu3 ws reopen`):
   ```bash

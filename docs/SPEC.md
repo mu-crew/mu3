@@ -129,17 +129,18 @@ Only **2 splits** (**Subtasks** in the DAG, and **Wave** as `runs` sharing a `wa
 
 All verbs accept `--db <path>` (or `$MU3_DB`); mutations accept `--request-id <id>`.
 
-- **Workstreams:** `ws init`, `ws list`, `ws show`, `ws close` (guarded), `ws archive` (only from `closed`), `ws reopen` (from `closed` or `archived`)
-- **Units & DAG:** `unit add`, `unit get`, `unit list`, `unit edge`, `unit unedge`, `unit state` (Close Guard on by default for `done`)
-- **Runs & Waves:** `run reserve`, `run bind`, `run settle`, `run dispose` (`kept|dropped|deferred --reason`), `run fetch`, `run list`
-- **Landings:** `land check`, `land record`
+- **Workstreams:** `ws init`, `ws list`, `ws show`, `ws stats`, `ws close` (guarded), `ws archive` (only from `closed`), `ws reopen` (from `closed` or `archived`)
+- **Units & DAG:** `unit add [--after <id>] [--before <id>]`, `unit get`, `unit list`, `unit deliverable`, `unit edge`, `unit unedge`, `unit state` (Close Guard on by default for `done`)
+- **Runs & Waves:** `run reserve`, `run bind`, `run settle`, `run dispose` (`kept|dropped|deferred --reason`), `run reobserve`, `run fetch`, `run list`
+- **Landings:** `land check [--record] [--close]`, `land record`
+- **Managed Worktrees:** `wt add [--dir <path>] [--from <ref>]`, `wt rm [--force --reason <why>]`, `wt prune [--dry-run]`
 - **Events:** `log add` (`brief|note|human_needed|human_resolved|log`), `log list`
 - **Plugins, Hosts, Workspaces, Effects:** `plugin add [--update]|list|rm|reconcile`, `effect resolve`, `host add|acquire|check|drain|release|list`, `workspace prepare|status|remove|list`
-- **Queries:** `next` (priority queue: human-needed → undisposed wave arms → stale/unknown runs → ready to land/close → ready work/findings), `status` (full structured snapshot for visuals), `sql` (read-only)
-- **Setup, Diagnostics & Reference:** `init` (installs embedded Agent Skill + slash prompts), `doctor [--deep]` (checks git, db, plugins, effects, runs, human_needed, skills, harness_assets, `mu_conflicts`), `guide` (live CLI verb/flag reference generated from `clap`)
+- **Queries:** `next` (priority queue: human-needed → undisposed wave arms → stale/unknown runs → ready to land/close → ready work/findings), `status [--section <summary|units|dag|runs|waves|human|next|all>]` (progressive-disclosure compact overview + targeted chunks), `sql` (read-only)
+- **Setup, Diagnostics & Reference:** `init` (installs embedded Agent Skill + slash prompts), `doctor [--deep]` (checks git, db, repos, plugins, effects, runs, human_needed, skills, harness_assets, `mu_conflicts`), `guide` (live CLI verb/flag reference generated from `clap`)
 
 ---
 
 ## 7. Built-in Skills & Slash Prompts
 
-Shipped embedded in the binary (`skills/mu3/` + `prompts/mu3-*.md`) and installed via `mu3 init`. See [`docs/prompts.md`](prompts.md) for the complete index of all 14 `/mu3-*` slash prompts and 12 recipes.
+Shipped embedded in the binary (`skills/mu3/` + `prompts/mu3-*.md`) and installed via `mu3 init`. See [`docs/prompts.md`](prompts.md) for the complete index of all 12 `/mu3-*` slash prompts and 13 recipes.
