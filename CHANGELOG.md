@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.0
+
+### Added
+
+- **Managed worktrees (`mu3 wt add|rm|prune`):** hardened fallback worktree lifecycle for non-git project roots / external `--repo` targets, with clean-tree, live HEAD/landing SHA, main-worktree, and path-traversal guards.
+- **Progressive-disclosure `mu3 status`:** compact default overview (`workstream`, `counts`, compact `units`, `sections`) with repeatable `--section <summary|units|dag|runs|waves|human|next|all>` slices and a consistent WAL read transaction.
+- **Orchestrator ergonomics:**
+  - `mu3 run reobserve <run_id>` to refresh `head_sha` after orchestrator-applied small review fixes.
+  - Auto-inherited `--worktree` on follow-up local `work` runs in `mu3 run bind`.
+  - Inline atomic DAG edges via `mu3 unit add --after <id> --before <id>`.
+  - One-shot landing via `mu3 land check --record [--close]` (with pre-record Close Guard and `HEAD_MISMATCH` checks).
+  - `mu3 ws stats <ws>` summary metrics.
+  - Context-aware `next` hints after `review` `verdict: fail` on `deliverable: code` units.
+- **Early repo health checks:** `SHALLOW_REPO` / `PARTIAL_REPO` rejection on `ws init --repo`, plus `repos` and `harness_assets` checks in `mu3 doctor`.
+- **Grok & Muse prompt-skills** in `mu3 init` and new **`/mu3-cleanup`** slash prompt with expanded `recipes/cleanup.md`.
+
+### Changed
+
+- Split monolithic `src/ops.rs` into `src/ops/` domain submodules and `src/main.rs` into `src/cli/` submodules (preserving the public `mu3::ops::*` API).
+- Updated embedded skills, recipes, prompts, `docs/SPEC.md`, `docs/prompts.md`, and `README.md` for `0.2.0` CLI surface.
+
+### Fixed
+
+- Allow non-writable `/nix` owned by `nobody` / Nix store UID in plugin security checks.
+
 ## 0.1.1
 
 ### Fixed
