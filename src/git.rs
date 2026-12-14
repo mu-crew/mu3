@@ -707,3 +707,109 @@ fn verify_attestation(
     }
     Ok(Ok(()))
 }
+
+// ---------------------------------------------------------------------------
+// Repo detection & managed worktree helpers (`mu3 wt`)
+// ---------------------------------------------------------------------------
+
+/// `true` when `path` is inside a git repository (`git rev-parse --git-dir` succeeds).
+pub fn is_git_repo(path: &Path) -> bool {
+    run_git(path, &["rev-parse", "--git-dir"]).is_ok_and(|o| o.success())
+}
+
+/// Return the canonical path of the repository's primary/main working tree (`--show-toplevel`).
+pub fn main_worktree_path(repo: &Path) -> Result<std::path::PathBuf> {
+    let top = run_git_ok(repo, &["rev-parse", "--show-toplevel"])?.stdout_str();
+    let p = std::path::PathBuf::from(top);
+    Ok(std::fs::canonicalize(&p).unwrap_or(p))
+}
+
+/// Hardened git command for `mu3 wt` operations (scrubbed `GIT_*`, hooks, fsmonitor & filter
+/// drivers disabled).
+fn git_wt_command(repo: &Path) -> Result<Command> {
+    let mut cmd = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
+    cmd.arg("-c")
+        .arg("core.fsmonitor=")
+        .arg("-c")
+        .arg("core.hooksPath=/dev/null");
+    // Neutralize repo-configured filter.<name>.clean|process drivers so git's internal
+    // cleanliness check during `worktree remove` cannot execute arbitrary commands.
+    for o in filter_neutralisers(repo)? {
+        cmd.arg("-c").arg(o);
+    }
+    cmd.arg("-C").arg(repo);
+    Ok(cmd)
+}
+
+/// Create a detached worktree at `path` checked out to `base_ref`, then observe it.
+pub fn worktree_add(repo: &Path, path: &Path, base_ref: &str) -> Result<WorktreeObservation> {
+    validate_rev_arg(base_ref, "base_ref")?;
+    if path.exists() {
+        return Err(Mu3Error::GuardRefused {
+            code: "WORKTREE_EXISTS",
+            message: format!("worktree path {} already exists", path.display()),
+            details: json!({ "path": path.display().to_string() }),
+            next: vec![],
+        });
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let out = git_wt_command(repo)?
+        .args(["worktree", "add", "--detach", "--"])
+        .arg(path)
+        .arg(base_ref)
+        .output()
+        .map_err(|e| Mu3Error::Git(format!("failed to execute git worktree add: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(Mu3Error::Git(format!(
+            "git worktree add --detach -- {} {} failed: {stderr}",
+            path.display(),
+            base_ref
+        )));
+    }
+    observe_worktree(path)
+}
+
+/// Remove a git worktree and prune stale admin metadata.
+pub fn worktree_remove(repo: &Path, path: &Path, force: bool) -> Result<()> {
+    let mut cmd = git_wt_command(repo)?;
+    cmd.args(["worktree", "remove"]);
+    if force {
+        cmd.arg("--force");
+    }
+    cmd.arg("--").arg(path);
+    let out = cmd
+        .output()
+        .map_err(|e| Mu3Error::Git(format!("failed to execute git worktree remove: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(Mu3Error::Git(format!(
+            "git worktree remove {} failed: {stderr}",
+            path.display()
+        )));
+    }
+    worktree_prune(repo)
+}
+
+/// Prune stale git worktree administrative entries.
+pub fn worktree_prune(repo: &Path) -> Result<()> {
+    let out = git_wt_command(repo)?
+        .args(["worktree", "prune"])
+        .output()
+        .map_err(|e| Mu3Error::Git(format!("failed to execute git worktree prune: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(Mu3Error::Git(format!(
+            "git worktree prune failed: {stderr}"
+        )));
+    }
+    Ok(())
+}

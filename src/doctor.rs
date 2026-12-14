@@ -63,6 +63,7 @@ pub fn run(conn: &Connection, deep: bool, home: Option<&Path>) -> Result<Report>
     let mut rep = Report::default();
     check_git(&mut rep);
     check_db(conn, deep, &mut rep)?;
+    check_workstream_repos(conn, &mut rep)?;
     check_plugins(conn, &mut rep)?;
     check_effects(conn, &mut rep)?;
     check_runs(conn, &mut rep)?;
@@ -550,4 +551,66 @@ fn check_mu_conflicts(home: Option<&Path>, rep: &mut Report) {
         );
     }
     rep.check("mu_conflicts", true, json!({ "detected": found.len() }));
+}
+
+/// Check open workstreams' configured `--repo` paths for missing dirs or shallow/partial clones.
+fn check_workstream_repos(conn: &Connection, rep: &mut Report) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT name, repo FROM workstreams WHERE status = 'open' AND repo IS NOT NULL ORDER BY id",
+    )?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut checked = 0usize;
+    let mut ok_count = 0usize;
+    let mut issues_found = 0usize;
+    for (ws_name, repo_str) in rows {
+        checked += 1;
+        let p = Path::new(&repo_str);
+        if !p.is_dir() {
+            issues_found += 1;
+            rep.issue(
+                "repos",
+                "REPO_MISSING",
+                format!("workstream '{ws_name}' repo {repo_str} does not exist"),
+                json!({ "workstream": ws_name, "repo": repo_str }),
+            );
+            continue;
+        }
+        if !git::is_git_repo(p) {
+            rep.warning(
+                "repos",
+                "REPO_NOT_GIT",
+                format!("workstream '{ws_name}' repo {repo_str} is not a git repository"),
+                json!({ "workstream": ws_name, "repo": repo_str }),
+            );
+            continue;
+        }
+        match git::ensure_complete_repo(p) {
+            Ok(()) => ok_count += 1,
+            Err(Mu3Error::GuardRefused { code, message, .. }) => {
+                issues_found += 1;
+                rep.issue(
+                    "repos",
+                    code,
+                    format!("workstream '{ws_name}': {message}"),
+                    json!({ "workstream": ws_name, "repo": repo_str }),
+                );
+            }
+            Err(e) => {
+                rep.warning(
+                    "repos",
+                    "REPO_CHECK_ERROR",
+                    format!("workstream '{ws_name}' repo check failed: {e}"),
+                    json!({ "workstream": ws_name, "repo": repo_str }),
+                );
+            }
+        }
+    }
+    rep.check(
+        "repos",
+        issues_found == 0,
+        json!({ "checked": checked, "complete": ok_count, "issues": issues_found }),
+    );
+    Ok(())
 }

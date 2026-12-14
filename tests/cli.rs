@@ -1988,6 +1988,7 @@ fn doctor_reports_healthy_and_detects_tampered_plugin_and_missing_skills() {
         vec![
             "git",
             "db",
+            "repos",
             "plugins",
             "effects",
             "runs",
@@ -2042,7 +2043,7 @@ fn doctor_reports_healthy_and_detects_tampered_plugin_and_missing_skills() {
     ok(&e, &["plugin", "add", "fake", "--", s(&plug)]);
     let r = doctor(false);
     assert_eq!(r.data()["healthy"], true, "{}", r.raw);
-    assert_eq!(r.data()["checks"][2]["detail"]["count"], 1);
+    assert_eq!(r.data()["checks"][3]["detail"]["count"], 1);
 
     let mut f = fs::OpenOptions::new().append(true).open(&plug).unwrap();
     f.write_all(b"\n# tampered\n").unwrap();
@@ -2125,9 +2126,9 @@ fn doctor_flags_unknown_effects_and_stuck_runs_and_counts_human_needed() {
         .collect();
     assert!(codes.contains(&"EFFECTS_UNRESOLVED"), "{}", r.raw);
     assert!(codes.contains(&"RUNS_UNRESOLVED"), "{}", r.raw);
-    assert_eq!(r.data()["checks"][3]["detail"]["unknown"], 1);
     assert_eq!(r.data()["checks"][4]["detail"]["unknown"], 1);
-    assert_eq!(r.data()["checks"][5]["detail"]["unresolved"], 1);
+    assert_eq!(r.data()["checks"][5]["detail"]["unknown"], 1);
+    assert_eq!(r.data()["checks"][6]["detail"]["unresolved"], 1);
     let argv = r.json["next"][0]["argv"].as_array().unwrap();
     assert_eq!(
         &argv[..3],
