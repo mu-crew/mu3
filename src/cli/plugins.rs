@@ -428,6 +428,9 @@ pub(crate) fn workspace_prepare(ctx: &Ctx, a: &WorkspacePrepareArgs) -> Result<O
     if let Some(b) = &a.branch {
         p["branch"] = json!(b);
     }
+    if let Some(lr) = &ws.repo {
+        p["local_repo"] = json!(lr);
+    }
     let (effect_id, res) = match ctx.mutating(
         &a.plugin,
         "workspace.prepare",
