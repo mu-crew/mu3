@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+### Added
+
+- `mu3 workspace remove --force`: forward `force: true` to workspace plugins when removing a remote workspace.
+- Pass optional workstream `local_repo` in `workspace.prepare` plugin requests.
+
 ## 0.2.0
 
 ### Added
