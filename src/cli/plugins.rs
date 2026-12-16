@@ -501,7 +501,7 @@ pub(crate) fn workspace_status(ctx: &Ctx, a: &WorkspaceIdArgs) -> Result<Out> {
     ok(json!({ "workspace": w, "observed": o }), vec![])
 }
 
-pub(crate) fn workspace_remove(ctx: &Ctx, a: &WorkspaceIdArgs) -> Result<Out> {
+pub(crate) fn workspace_remove(ctx: &Ctx, a: &WorkspaceRemoveArgs) -> Result<Out> {
     let conn = &ctx.conn;
     let w = ops::workspace_get(conn, &a.workspace_id)?;
     if w.state != WorkspaceState::Active {
@@ -535,6 +535,9 @@ pub(crate) fn workspace_remove(ctx: &Ctx, a: &WorkspaceIdArgs) -> Result<Out> {
     let mut p = json!({ "path": w.path });
     if let Some(h) = host_ref {
         p["host_ref"] = json!(h);
+    }
+    if a.force {
+        p["force"] = json!(true);
     }
     let (effect_id, _res) = ctx.mutating(
         &pn,

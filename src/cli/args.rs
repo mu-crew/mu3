@@ -681,7 +681,7 @@ pub(crate) enum WorkspaceCmd {
     /// Observe a workspace
     Status(WorkspaceIdArgs),
     /// Remove a workspace through its plugin (write-ahead effect)
-    Remove(WorkspaceIdArgs),
+    Remove(WorkspaceRemoveArgs),
     /// List workspaces of a workstream
     List(WorkspaceListArgs),
 }
@@ -705,6 +705,14 @@ pub(crate) struct WorkspacePrepareArgs {
 #[derive(Args, Debug, Serialize)]
 pub(crate) struct WorkspaceIdArgs {
     pub(crate) workspace_id: String,
+}
+
+#[derive(Args, Debug, Serialize)]
+pub(crate) struct WorkspaceRemoveArgs {
+    pub(crate) workspace_id: String,
+    /// Force removal even when the worktree has modified or untracked files
+    #[arg(long)]
+    pub(crate) force: bool,
 }
 
 #[derive(Args, Debug, Serialize)]
