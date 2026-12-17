@@ -90,7 +90,9 @@ pub(crate) fn repair_subject(conn: &Connection, eff: &EffectRecord) -> Result<Op
         Some("workspace") => match ops::workspace_get(conn, sid) {
             Ok(w) => match eff.method.as_str() {
                 "workspace.prepare" => w.state == WorkspaceState::Pending,
-                "workspace.remove" => w.state == WorkspaceState::Active,
+                "workspace.remove" => {
+                    w.state == WorkspaceState::Active || w.state == WorkspaceState::Pending
+                }
                 _ => true,
             },
             Err(Mu3Error::NotFound(_)) => false,
@@ -506,7 +508,7 @@ pub(crate) fn workspace_remove(ctx: &Ctx, a: &WorkspaceRemoveArgs) -> Result<Out
     let w = ops::workspace_get(conn, &a.workspace_id)?;
     if w.state == WorkspaceState::Removed || (!a.force && w.state != WorkspaceState::Active) {
         let hint = if w.state == WorkspaceState::Pending {
-            "; pass --force to remove a stuck pending workspace"
+            "; resolve any pending/unknown effects first, then pass --force --reason <why> if still stuck"
         } else {
             "; only active workspaces can be removed"
         };
@@ -515,6 +517,34 @@ pub(crate) fn workspace_remove(ctx: &Ctx, a: &WorkspaceRemoveArgs) -> Result<Out
             format!("workspace {} is {}{hint}", w.id, w.state),
             json!({ "workspace": w.id, "state": w.state }),
         ));
+    }
+    if w.state == WorkspaceState::Pending {
+        let unresolved: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM effects WHERE subject_kind = 'workspace' AND subject_id = ?1 AND status IN ('pending','unknown')",
+            params![w.id],
+            |r| r.get(0),
+        )?;
+        if unresolved > 0 {
+            return Err(guard(
+                "EFFECT_UNRESOLVED",
+                format!(
+                    "workspace {} still has {unresolved} unresolved effect(s); run `mu3 plugin reconcile` or `mu3 effect resolve` first",
+                    w.id
+                ),
+                json!({ "workspace": w.id, "unresolved_effects": unresolved }),
+            ));
+        }
+        let reason = a.reason.as_deref().map(str::trim).unwrap_or("");
+        if reason.is_empty() {
+            return Err(guard(
+                "REASON_REQUIRED",
+                format!(
+                    "removing pending workspace {} with --force requires --reason <why>",
+                    w.id
+                ),
+                json!({ "workspace": w.id, "state": w.state }),
+            ));
+        }
     }
     let busy: i64 = conn.query_row(
         "SELECT COUNT(*) FROM runs WHERE workspace_id = ?1 AND status IN ('reserved','running','unknown')",
@@ -534,8 +564,17 @@ pub(crate) fn workspace_remove(ctx: &Ctx, a: &WorkspaceRemoveArgs) -> Result<Out
         return ok(json!({ "workspace": w, "effect_id": null }), vec![]);
     };
     if a.force && w.state == WorkspaceState::Pending && w.path.is_empty() {
+        let reason = a.reason.as_deref().map(str::trim).unwrap_or("");
         let w =
             ops::workspace_mark_state(conn, &w.id, WorkspaceState::Removed, &Default::default())?;
+        ops::log_mutation(
+            conn,
+            w.workstream_id,
+            None,
+            None,
+            &format!("workspace {} force-removed from pending: {reason}", w.id),
+            json!({ "workspace_id": w.id, "from": "pending", "reason": reason }),
+        )?;
         return ok(json!({ "workspace": w, "effect_id": null }), vec![]);
     }
     let host_ref = host_ref_of(conn, w.host_id)?;

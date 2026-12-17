@@ -392,7 +392,7 @@ fn log_event(
     Ok(conn.last_insert_rowid())
 }
 
-fn log_mutation(
+pub fn log_mutation(
     conn: &Connection,
     ws_id: i64,
     unit_id: Option<i64>,

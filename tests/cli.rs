@@ -1664,12 +1664,111 @@ fn host_acquire_refused_while_unknown_and_workspace_remove_refused_while_pending
     assert_eq!(w["state"], "pending");
     assert_eq!(w["path"], "");
     let wid = str_of(&w["id"]);
-    refused(
+    let r = refused(
         &e,
         &["workspace", "remove", &wid],
         2,
         "WORKSPACE_NOT_ACTIVE",
     );
+    assert!(
+        r.json["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--force --reason"),
+        "expected pending refusal hint, got: {}",
+        r.json
+    );
+
+    // While the crashed prepare effect is still unknown, even --force is refused.
+    refused(
+        &e,
+        &[
+            "workspace",
+            "remove",
+            &wid,
+            "--force",
+            "--reason",
+            "cleanup",
+        ],
+        2,
+        "EFFECT_UNRESOLVED",
+    );
+
+    // Once the prepare effect is resolved (not_applied), workspace is already marked removed,
+    // and removing an already-removed workspace even with --force is still refused.
+    let eids = ok(&e, &["sql", "SELECT effect_id FROM effects WHERE method = 'workspace.prepare'"]);
+    let prepare_eid = str_of(&eids.data()["rows"][0]["effect_id"]);
+    ok(
+        &e,
+        &[
+            "effect",
+            "resolve",
+            &prepare_eid,
+            "--not-applied",
+            "--reason",
+            "crashed before creating worktree",
+        ],
+    );
+    refused(
+        &e,
+        &[
+            "workspace",
+            "remove",
+            &wid,
+            "--force",
+            "--reason",
+            "retry",
+        ],
+        2,
+        "WORKSPACE_NOT_ACTIVE",
+    );
+
+    // A stuck pending workspace with no unresolved effects requires --reason with --force,
+    // then transitions to removed with effect_id: null and logs a mutation event.
+    let conn = rusqlite::Connection::open(&e.db).unwrap();
+    let stuck_wid = "00000000-0000-0000-0000-000000000099";
+    mu3::ops::workspace_upsert_pending(
+        &conn,
+        "w",
+        &mu3::ops::WorkspaceInput {
+            id: Some(stuck_wid),
+            host_id: None,
+            plugin_name: Some("flaky"),
+            path: "",
+            branch: None,
+            base_sha: Some(&sha),
+        },
+    )
+    .unwrap();
+    drop(conn);
+
+    refused(
+        &e,
+        &["workspace", "remove", stuck_wid, "--force"],
+        2,
+        "REASON_REQUIRED",
+    );
+    let r = ok(
+        &e,
+        &[
+            "workspace",
+            "remove",
+            stuck_wid,
+            "--force",
+            "--reason",
+            "node vanished",
+        ],
+    );
+    assert_eq!(r.data()["workspace"]["state"], "removed");
+    assert!(r.data()["effect_id"].is_null());
+    let ev = ok(
+        &e,
+        &[
+            "sql",
+            "SELECT kind, body FROM events WHERE kind = 'mutation' AND body LIKE '%force-removed from pending%'",
+        ],
+    );
+    assert_eq!(ev.data()["rows"].as_array().unwrap().len(), 1);
 }
 
 #[test]

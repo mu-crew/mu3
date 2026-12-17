@@ -121,7 +121,7 @@ Only **2 splits** (**Subtasks** in the DAG, and **Wave** as `runs` sharing a `wa
   - **Core (2):** `plugin.hello` → `{ protocol: 1, name, version, seams }`, `effect.reconcile({ effect_id })` → `{ state: "applied"|"not_applied"|"unknown", result? }`
   - **`host` (3):** `host.acquire({ effect_id, name, params })` → `{ host_ref, meta }`, `host.status({ host_ref })` → `{ state, age_ms?, meta? }`, `host.release({ effect_id, host_ref })` → `{ released: true }`
   - **`link` (2):** `link.check({ host_ref })` → `{ ok, latency_ms, detail? }`, `link.fetch({ host_ref, remote_repo, local_repo, rev, target_ref, expected_sha })` → `{ fetched_sha }`
-  - **`workspace` (3):** `workspace.prepare({ effect_id, host_ref?, repo, base_sha, branch? })` → `{ path, branch, base_sha }`, `workspace.status({ host_ref?, path })` → `{ head_sha, branch, detached, dirty (required boolean), untracked_count, observed_at }`, `workspace.remove({ effect_id, host_ref?, path })` → `{ removed: true }`
+  - **`workspace` (3):** `workspace.prepare({ effect_id, host_ref?, repo, base_sha, branch? })` → `{ path, branch, base_sha }`, `workspace.status({ host_ref?, path })` → `{ head_sha, branch, detached, dirty (required boolean), untracked_count, observed_at }`, `workspace.remove({ effect_id, host_ref?, path, force? })` → `{ removed: true }` (CLI `workspace remove --force --reason <why>` may also clear a stuck `pending` row locally once no unresolved effects remain, logged as a `mutation` event)
 
 ---
 

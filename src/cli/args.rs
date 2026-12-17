@@ -710,9 +710,12 @@ pub(crate) struct WorkspaceIdArgs {
 #[derive(Args, Debug, Serialize)]
 pub(crate) struct WorkspaceRemoveArgs {
     pub(crate) workspace_id: String,
-    /// Force removal even when the worktree has modified or untracked files
+    /// Force removal even when the worktree has modified/untracked files or is stuck pending (after resolving effects)
     #[arg(long)]
     pub(crate) force: bool,
+    /// Required with --force when removing a stuck pending workspace (logged as a mutation event)
+    #[arg(long)]
+    pub(crate) reason: Option<String>,
 }
 
 #[derive(Args, Debug, Serialize)]
