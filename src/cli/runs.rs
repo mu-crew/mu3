@@ -59,16 +59,23 @@ pub(crate) fn run_reserve(ctx: &Ctx, a: &RunReserveArgs) -> Result<Out> {
     r.model = a.model.as_deref();
     r.subject_sha = subject_sha.as_deref();
     let run = ops::run_reserve(conn, &r)?;
-    let bind_hint = if matches!(run.kind, RunKind::Review | RunKind::Refute) {
-        hint!(
+    let bind_hint = match run.placement {
+        Placement::RemoteLoop => hint!(
+            "After starting the remote session, bind its external run/session id";
+            "run", "bind", &run.id, "--external-run-id", "<remote_id>", "--session-ref", "<session>"
+        ),
+        Placement::RemoteWorkspace => hint!(
+            "After committing in the remote workspace, settle the run so mu3 observes and fetches its head";
+            "run", "settle", &run.id, "--status", "done", "--summary", "<summary>"
+        ),
+        Placement::Local if matches!(run.kind, RunKind::Review | RunKind::Refute) => hint!(
             "After T3 delegate_task (clientRequestId = this run id), bind the read-only run";
             "run", "bind", &run.id, "--external-thread-id", "<thread>"
-        )
-    } else {
-        hint!(
+        ),
+        Placement::Local => hint!(
             "After T3 delegate_task (clientRequestId = this run id), bind the run so mu3 observes base/head";
             "run", "bind", &run.id, "--external-thread-id", "<thread>", "--worktree", "<path>"
-        )
+        ),
     };
     let next = vec![
         bind_hint,
