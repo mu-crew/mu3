@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `recipes/catch-up.md` + `/mu3-catch-up`: re-enter old work — still-needed check,
+  DROP (close ours, notify teammate, recorded-handle clean, settle) or CONTINUE
+  (stale-work gate via course-correct, then unsettled ELI5). Distinct from
+  `cleanup` (post-`ws close` teardown).
+  Provenance: adapted from [t3dotgg/tstack](https://github.com/t3dotgg/tstack)
+  `skills/catch-up` @ `b4260d8` (MIT); mu3-shaped (ws/log/settle, links to
+  course-correct + cleanup) rather than vendored as a skill.
+
+### Changed
+
+- `recipes/cleanup.md`: stop task-started processes only by a recorded handle
+  (task id, PID after cmdline check, or named DB/branch — never port, process
+  name, or pattern); points at catch-up for re-entry.
+  Provenance: handle rule from tstack `catch-up` @ `b4260d8`.
+- `recipes/adversarial-review.md`: triage step — bare "add a test" / rare edge /
+  untouched path are nits regardless of label; stop the loop if review fixes grow
+  the diff.
+  Provenance: review brakes from tstack `sol-loop` @ `b4260d8`.
+- `recipes/course-correct.md`: stale-work gate before a revive — four conceptual
+  conflict questions, then MODERNIZE / REWORK / CLOSE (a clean rebase is not proof
+  the work still belongs); CONTINUE handoff points at catch-up.
+  Provenance: conceptual-conflict gate from tstack `modernize` @ `b4260d8`.
+
 ## 0.2.2
 
 ### Fixed

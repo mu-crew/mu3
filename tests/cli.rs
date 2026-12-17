@@ -1912,11 +1912,11 @@ fn init_installs_embedded_skills_and_prompts_idempotently() {
 
     // Dry run: plans everything, writes nothing.
     let r = init(&["--dry-run"]);
-    // shared (14) + pi prompts (13) + claude skill (14) + claude commands (13)
+    // shared (15) + pi prompts (14) + claude skill (15) + claude commands (14)
     assert_eq!(r.data()["dry_run"], true);
     assert_eq!(
         r.data()["would_write"].as_array().unwrap().len(),
-        54,
+        58,
         "{}",
         r.raw
     );
@@ -1932,7 +1932,7 @@ fn init_installs_embedded_skills_and_prompts_idempotently() {
     let r = init(&[]);
     assert_eq!(
         r.data()["written"].as_array().unwrap().len(),
-        54,
+        58,
         "{}",
         r.raw
     );
@@ -1954,7 +1954,7 @@ fn init_installs_embedded_skills_and_prompts_idempotently() {
         let recipes = fs::read_dir(home.join(root).join("recipes"))
             .unwrap()
             .count();
-        assert_eq!(recipes, 13, "{root}");
+        assert_eq!(recipes, 14, "{root}");
     }
     for dir in [".pi/agent/prompts", ".claude/commands"] {
         let n = fs::read_dir(home.join(dir))
@@ -1967,7 +1967,7 @@ fn init_installs_embedded_skills_and_prompts_idempotently() {
                     .starts_with("mu3-")
             })
             .count();
-        assert_eq!(n, 13, "{dir}");
+        assert_eq!(n, 14, "{dir}");
     }
     // Undetected harnesses are left alone; Pi gets prompts only; no stray temp files or hooks.
     assert!(
@@ -1987,7 +1987,7 @@ fn init_installs_embedded_skills_and_prompts_idempotently() {
         r.raw
     );
     assert_eq!(r.data()["updated"].as_array().unwrap().len(), 0);
-    assert_eq!(r.data()["unchanged_count"], 54);
+    assert_eq!(r.data()["unchanged_count"], 58);
 
     // A drifted file is updated (and only that file); --dry-run reports it as would_update.
     let victim = home.join(".claude/commands/mu3-next.md");
@@ -2003,7 +2003,7 @@ fn init_installs_embedded_skills_and_prompts_idempotently() {
         strings(&r.data()["updated"]),
         vec![victim.display().to_string()]
     );
-    assert_eq!(r.data()["unchanged_count"], 53);
+    assert_eq!(r.data()["unchanged_count"], 57);
 
     // Explicit --harness adds harnesses whose config dir does not exist yet.
     let r = init(&["--harness", "codex,muse"]);
@@ -2013,7 +2013,7 @@ fn init_installs_embedded_skills_and_prompts_idempotently() {
     );
     assert_eq!(
         r.data()["written"].as_array().unwrap().len(),
-        14 + 13 + 14 + 13,
+        15 + 14 + 15 + 14,
         "{}",
         r.raw
     );
@@ -2035,7 +2035,7 @@ fn init_without_any_harness_installs_shared_skill_and_hints_all() {
     let r = run_bin_in(&e, Some(&home), &["init"]);
     assert_eq!(r.code, 0, "{}", r.raw);
     assert_eq!(r.data()["detected_harnesses"], serde_json::json!([]));
-    assert_eq!(r.data()["written"].as_array().unwrap().len(), 14);
+    assert_eq!(r.data()["written"].as_array().unwrap().len(), 15);
     assert!(home.join(".agents/skills/mu3/SKILL.md").is_file());
     assert_eq!(
         r.json["next"][0]["argv"],

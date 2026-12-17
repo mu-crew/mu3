@@ -18,18 +18,22 @@ Use when a unit's commits must be checked by someone other than their author bef
 4. **Reviewer brief:** reproduce claimed failures; report unmet requirements, untested or
    broken behaviour, scope creep, unsupported evidence — each with `file:line` and a command;
    `UNVERIFIED` for what it could not check. Findings, not style.
-5. **Settle with a typed verdict** after reading its report:
+5. **Triage findings yourself** before acting. A bare "add a test", a rare edge case, or an
+   untouched path is a **nit** no matter how the reviewer labeled it. Fix blockers and real
+   `should` items; decline nits in one line. If review fixes grow the diff meaningfully,
+   **stop the loop** and ask before continuing.
+6. **Settle with a typed verdict** after reading its report:
    - ACCEPT: `mu3 run settle <rev> --status done --verdict pass --evidence "<command it ran>: <result>"`
    - REJECT: `--status done --verdict fail --summary "<n> findings: <ids>"`; each finding becomes
      a unit ([findings](findings.md)).
-6. **Act.** `pass`: land. `fail`:
+7. **Act.** `pass`: land. `fail`:
    - **Non-trivial fix:** reserve a follow-up `work` run on the same unit (`run bind` inherits
      the existing worktree automatically), then reserve a fresh review run against the new `head_sha`
      (a later `pass` supersedes the `fail`).
    - **Small fix applied directly by the orchestrator:** commit/amend in the unit's worktree and
      run `mu3 run reobserve <work_run_id>` to advance `head_sha` cleanly (preserving `base_sha`
      and logging an audit event), then reserve a fresh review run against the new `head_sha`.
-7. **Two `fail` verdicts on one unit end the loop**: split it ([split](split.md)), change the
+8. **Two `fail` verdicts on one unit end the loop**: split it ([split](split.md)), change the
    criteria, or `human_needed`.
 
 - A review that ran no command is no verdict: settle `--status failed` and re-run it.
