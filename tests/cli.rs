@@ -1696,7 +1696,13 @@ fn host_acquire_refused_while_unknown_and_workspace_remove_refused_while_pending
 
     // Once the prepare effect is resolved (not_applied), workspace is already marked removed,
     // and removing an already-removed workspace even with --force is still refused.
-    let eids = ok(&e, &["sql", "SELECT effect_id FROM effects WHERE method = 'workspace.prepare'"]);
+    let eids = ok(
+        &e,
+        &[
+            "sql",
+            "SELECT effect_id FROM effects WHERE method = 'workspace.prepare'",
+        ],
+    );
     let prepare_eid = str_of(&eids.data()["rows"][0]["effect_id"]);
     ok(
         &e,
@@ -1711,14 +1717,7 @@ fn host_acquire_refused_while_unknown_and_workspace_remove_refused_while_pending
     );
     refused(
         &e,
-        &[
-            "workspace",
-            "remove",
-            &wid,
-            "--force",
-            "--reason",
-            "retry",
-        ],
+        &["workspace", "remove", &wid, "--force", "--reason", "retry"],
         2,
         "WORKSPACE_NOT_ACTIVE",
     );
