@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2
+
+### Fixed
+
+- `mu3 run reserve`: tailor `next` hints to the unit's placement (`remote_loop` / `remote_workspace` / `local`).
+- `mu3 workspace remove --force --reason <why>`: allow clearing stuck `pending` workspaces locally once no unresolved effects remain (`EFFECT_UNRESOLVED` guard), logged as a `mutation` event, with regression tests and updated `docs/SPEC.md` / CLI help.
+
 ## 0.2.1
 
 ### Added
