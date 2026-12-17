@@ -29,8 +29,12 @@ mu3 log add --ws <ws> --unit <id> --kind note --body "<GATE/RESULT/CONDITIONS>"
 ```
 
 Reuse needs the same tree, command, scope and conditions. A targeted pass, zero selected cases
-or a skipped required check is not a full pass. A new test sits at the lowest level that
-catches the failure.
+or a skipped required check is not a full pass.
+
+**Proof vs permanent tests.** Prove every fix directly (before/after repro, temporary test,
+or runtime check) and cite it in `--evidence`, then delete temporary repro tests unless they
+clear the repo's permanent CI bar. A kept test sits at the lowest level that catches a
+realistic regression.
 
 ## Upkeep
 

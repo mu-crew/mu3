@@ -16,12 +16,13 @@ conflicts. Answer all four before you push:
 
 Then pick a disposition and stop if it is not MODERNIZE:
 
-- **MODERNIZE** — goal and shape still fit; rebase (disposable worktree if the active
-  checkout is dirty), check `git range-diff` / the final diff, run focused checks, push.
+- **MODERNIZE** — goal and shape still fit; record the pre-rebase head SHA, rebase
+  (disposable worktree if the active checkout is dirty), check `git range-diff` / the final
+  diff, run focused checks, and push with `--force-with-lease=<branch>:<pre-rebase-sha>`.
 - **REWORK** — goal still holds, but a mechanical rebase keeps the wrong design; explain
   the smallest rewrite and do not push unless rework was asked.
 - **CLOSE** — superseded, obsolete, or not worth the cost; cite evidence and stop (do not
-  rebase or close without permission).
+  rebase or close without permission, unless [catch-up](catch-up.md) authorized it).
 
 When the human asked to *catch up* on old work, after this gate follow
 [catch-up](catch-up.md) (DROP path on CLOSE; ELI5 handoff on MODERNIZE/REWORK).
@@ -46,5 +47,5 @@ When the human asked to *catch up* on old work, after this gate follow
 6. **Apply** the in-plan ones (`unit edge`/`unedge --reason`, re-order, batch merges, tighter briefs).
    Record one `mu3 log add --ws <ws> --kind note --body "COURSE CHECK <date>: <changes + DAG diff>"`.
 7. **Escalate** scope, spend or goal changes, irreversible or external steps, judgment calls:
-   `mu3 log add --kind human_needed --body "course check: see note"`. Else resume the
+   `mu3 log add --ws <ws> --kind human_needed --body "course check: see note"`. Else resume the
    [orchestrator-loop](orchestrator-loop.md).

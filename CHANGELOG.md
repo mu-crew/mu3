@@ -14,17 +14,25 @@
 
 ### Changed
 
-- `recipes/cleanup.md`: stop task-started processes only by a recorded handle
-  (task id, PID after cmdline check, or named DB/branch — never port, process
-  name, or pattern); points at catch-up for re-entry.
+- `recipes/cleanup.md`: stop or remove task-started processes/resources only by a
+  recorded handle (task id, PID after cmdline check, or named DB/branch — never
+  port, process name, or pattern); points at catch-up for re-entry.
   Provenance: handle rule from tstack `catch-up` @ `b4260d8`.
-- `recipes/adversarial-review.md`: triage step — bare "add a test" / rare edge /
-  untouched path are nits regardless of label; stop the loop if review fixes grow
-  the diff.
-  Provenance: review brakes from tstack `sol-loop` @ `b4260d8`.
+- `recipes/adversarial-review.md` + `prompts/mu3-review.md`: anti-bloat reviewer
+  brief, triage step (nits-only settles `pass`, early-stop on non-behavioral
+  edits, `human_needed` if review fixes grow the diff), and parallel review-wave
+  discipline (fix known issues before dispatch; hold edits until the wave settles).
+  Provenance: review brakes from tstack `sol-loop` and wave discipline from
+  `council` @ `b4260d8`.
+- `recipes/test-health.md` + `recipes/brief.md`: separate fix proof from permanent
+  CI tests (prove fixes directly, delete temporary repro tests unless they clear
+  the repo's permanent CI bar).
+  Provenance: adapted from tstack `1a1d7b0` (across `full-send`, `sol-loop`,
+  `council`, `file-pr`, `babysit-pr`) @ `b4260d8`.
 - `recipes/course-correct.md`: stale-work gate before a revive — four conceptual
-  conflict questions, then MODERNIZE / REWORK / CLOSE (a clean rebase is not proof
-  the work still belongs); CONTINUE handoff points at catch-up.
+  conflict questions, then MODERNIZE (pinned `--force-with-lease`) / REWORK /
+  CLOSE (a clean rebase is not proof the work still belongs); CONTINUE handoff
+  points at catch-up.
   Provenance: conceptual-conflict gate from tstack `modernize` @ `b4260d8`.
 
 ## 0.2.2

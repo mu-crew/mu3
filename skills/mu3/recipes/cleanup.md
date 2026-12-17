@@ -9,9 +9,9 @@ Re-entering old work ("catch me up", is this PR still worth it?) is
 
 **Safety rule:** preview before deleting anything outside `mu3`'s managed state. Never
 force-remove dirty or unlanded worktrees, or delete unmerged branches, without human
-confirmation. Stop a task-started process only by a **recorded handle** — a task id, a
-PID after checking its command line, or a named DB/branch. Port, process name, and
-pattern are not handles.
+confirmation. Stop or remove a task-started process or resource only by a **recorded
+handle** — a task id, a PID after checking its command line, or a named DB/branch. Port,
+process name, and pattern are not handles.
 
 ## 1. T3 Code teardown
 

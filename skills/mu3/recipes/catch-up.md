@@ -20,8 +20,8 @@ settling the thread on DROP. Never merge or close a teammate's PR.
 ## 1. Still needed?
 
 Orient from live state, not memory: `mu3 status` / `mu3 ws list` if a workstream
-is involved; fetch the default branch; read live GitHub (or the forge) for PRs
-and issues this thread owns.
+is involved; fetch the default branch; read live PRs and issues this thread owns
+(prefer T3 Code's `pull_request_read` / `read_issue` over forge CLIs when available).
 
 - Already merged or closed?
 - Does the problem still exist on the default branch (not fixed, removed, or
@@ -38,19 +38,24 @@ when a workstream is in play.
 ## 2A. DROP — close, notify, clean, settle
 
 1. **Close.** Close this thread's open PR(s) and obsolete issues *we* opened,
-   with a one-line reason. If closing in favor of a teammate's *open* PR, leave
-   the shared bug/feature issue open for theirs to close.
-2. **Notify.** If closed in favor of a teammate's open PR, comment on theirs:
-   ours (link it) closed in their favor; ask them to tell the user directly if
-   theirs will not merge.
-3. **Clean.** Stop task-started processes and resources by **recorded handle**
-   only (same rule as [cleanup](cleanup.md): task id, PID after checking its
-   command line, or named DB/branch — never port, process name, or pattern).
+   with a one-line reason (`pull_request_update` or forge CLI). If closing in
+   favor of a teammate's *open* PR, leave the shared bug/feature issue open for
+   theirs to close.
+2. **Notify.** If closed in favor of a teammate's open PR, comment on theirs
+   (`pull_request_respond` or forge CLI): ours (link it) closed in their favor;
+   ask them to tell the user directly if theirs will not merge.
+3. **Clean.** Stop or remove task-started processes and resources by **recorded
+   handle** only (same rule as [cleanup](cleanup.md): task id, PID after checking
+   its command line, or named DB/branch — never port, process name, or pattern).
    Leave shared data, unhandled items, and user-owned dirty worktree files
-   untouched and note them. `unwatch_pull_request` if watching. Cancel leftover
-   delegates (`task_cancel` + `mu3 run settle … cancelled`) if this was a mu3
-   crew. Do **not** run the full post-`ws close` teardown unless the workstream
-   is already closed — that is [cleanup](cleanup.md).
+   untouched and note them. `unwatch_pull_request` if watching, and
+   `delete_scheduled_task` if a keep-driving watchdog was active. If this thread
+   owns a mu3 crew, cancel leftover delegates (`task_cancel` +
+   `mu3 run settle <id> --status cancelled`). If the workstream itself is still
+   open, mark remaining open units `wontfix --reason "dropped in catch-up"`,
+   close it (`mu3 ws close <ws>`), and run [cleanup](cleanup.md) — or, if
+   unlanded work makes abandoning it a judgment call, pause, ask, and leave the
+   thread unsettled.
 4. **Settle.** If every close and comment succeeded: in T3 Code, call
    `t3_thread_organize` with settle as the last tool call, then a brief receipt.
    On any failure, report the blocker and leave the thread unsettled.
@@ -59,9 +64,11 @@ when a workstream is in play.
 
 1. **Modernize** via [course-correct](course-correct.md) *Stale work*: answer the
    four conceptual-conflict questions, then MODERNIZE / REWORK / CLOSE.
-   - **MODERNIZE:** update onto the latest base (disposable worktree if the
-     active checkout is dirty), verify with range-diff / final diff, focused
-     checks, push only with the forge's safe force (`--force-with-lease` on git).
+   - **MODERNIZE:** record the pre-rebase head SHA, update onto the latest base
+     (disposable worktree if the active checkout is dirty), verify with
+     `git range-diff` / final diff and focused checks, and push only with the
+     forge's safe force pinned to the pre-rebase SHA
+     (`git push --force-with-lease=<branch>:<pre-rebase-sha>`).
    - **REWORK:** stop before pushing; put the smallest rewrite in the ELI5.
    - **CLOSE:** treat as DROP from step 2A (evidence already cited).
    - No PR yet: update a clean local branch onto latest base; leave dirty user
@@ -75,5 +82,5 @@ when a workstream is in play.
    - **What's left:** 1–3 bullets on real blockers or remaining work.
    - **Next step:** one concrete action or single decision, recommendation first.
 
-   If a judgment call is required, also
-   `mu3 log add --kind human_needed --body "catch-up: see ELI5"`.
+   If a judgment call is required and a workstream is in play, also
+   `mu3 log add --ws <ws> --kind human_needed --body "catch-up: see ELI5"`.

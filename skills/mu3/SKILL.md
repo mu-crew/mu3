@@ -3,9 +3,9 @@ name: mu3
 description: >-
   Structure, verification gates and durable history for multi-step, multi-model
   work in T3 Code. Use for crews of delegated agents with a unit DAG, review
-  gates, tournaments, finding triage, 4-rung landing verification, and visual
-  boards (status, next, split, join, land). Never write mu3's DB (no `sqlite3`);
-  read with `mu3 sql "<SELECT>"`, change with a verb.
+  gates, tournaments, finding triage, 4-rung landing verification, stale-work
+  catch-up, and visual boards (status, next, split, join, land). Never write
+  mu3's DB (no `sqlite3`); read with `mu3 sql "<SELECT>"`, change with a verb.
 ---
 
 # mu3
