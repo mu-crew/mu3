@@ -504,13 +504,15 @@ pub(crate) fn workspace_status(ctx: &Ctx, a: &WorkspaceIdArgs) -> Result<Out> {
 pub(crate) fn workspace_remove(ctx: &Ctx, a: &WorkspaceRemoveArgs) -> Result<Out> {
     let conn = &ctx.conn;
     let w = ops::workspace_get(conn, &a.workspace_id)?;
-    if w.state != WorkspaceState::Active {
+    if w.state == WorkspaceState::Removed || (!a.force && w.state != WorkspaceState::Active) {
+        let hint = if w.state == WorkspaceState::Pending {
+            "; pass --force to remove a stuck pending workspace"
+        } else {
+            "; only active workspaces can be removed"
+        };
         return Err(guard(
             "WORKSPACE_NOT_ACTIVE",
-            format!(
-                "workspace {} is {}; only active workspaces can be removed",
-                w.id, w.state
-            ),
+            format!("workspace {} is {}{hint}", w.id, w.state),
             json!({ "workspace": w.id, "state": w.state }),
         ));
     }
@@ -531,6 +533,11 @@ pub(crate) fn workspace_remove(ctx: &Ctx, a: &WorkspaceRemoveArgs) -> Result<Out
             ops::workspace_mark_state(conn, &w.id, WorkspaceState::Removed, &Default::default())?;
         return ok(json!({ "workspace": w, "effect_id": null }), vec![]);
     };
+    if a.force && w.state == WorkspaceState::Pending && w.path.is_empty() {
+        let w =
+            ops::workspace_mark_state(conn, &w.id, WorkspaceState::Removed, &Default::default())?;
+        return ok(json!({ "workspace": w, "effect_id": null }), vec![]);
+    }
     let host_ref = host_ref_of(conn, w.host_id)?;
     let mut p = json!({ "path": w.path });
     if let Some(h) = host_ref {
