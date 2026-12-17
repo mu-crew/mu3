@@ -33,7 +33,8 @@ EVIDENCE: <command>: <exit code / result>   (fast + slow gate records per test-h
 - Commit before you finish: the orchestrator lands **commits**, not the working tree.
   An empty `base..head` diff on a code unit is refused at settle.
 - Follow VERIFY and [test-health](test-health.md): fast while iterating, slow for your area
-  before you finish; report both records, or why one is inapplicable.
+  before you finish; report both records, or why one is inapplicable. Prove fixes directly
+  and delete temporary repro tests unless they clear the repo's permanent CI bar.
 - Keep each tool call to minutes; a long silent call looks hung.
 - A review or audit reports each problem with `file:line` + a command, one line each.
 - Can't or won't do it: finish with `BLOCKED: <why>` (the orchestrator decides `wontfix`/split).

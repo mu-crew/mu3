@@ -38,6 +38,10 @@ pub const SKILL_FILES: &[Asset] = &[
         content: include_str!("../skills/mu3/recipes/brief.md"),
     },
     Asset {
+        rel: "recipes/catch-up.md",
+        content: include_str!("../skills/mu3/recipes/catch-up.md"),
+    },
+    Asset {
         rel: "recipes/cleanup.md",
         content: include_str!("../skills/mu3/recipes/cleanup.md"),
     },
@@ -85,6 +89,10 @@ pub const SKILL_FILES: &[Asset] = &[
 
 /// `mu3-*.md` slash prompts, relative to a harness prompts dir.
 pub const PROMPT_FILES: &[Asset] = &[
+    Asset {
+        rel: "mu3-catch-up.md",
+        content: include_str!("../prompts/mu3-catch-up.md"),
+    },
     Asset {
         rel: "mu3-cleanup.md",
         content: include_str!("../prompts/mu3-cleanup.md"),

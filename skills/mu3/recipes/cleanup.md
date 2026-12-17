@@ -4,9 +4,14 @@ Run this checklist after `mu3 ws close <ws>` succeeds (or when cancelling an aba
 workstream) so no stray delegates, schedules, workspaces, worktrees, or scratch files linger.
 Lean into **T3 Code**'s native tools first; `mu3` cleans up only what it owns.
 
+Re-entering old work ("catch me up", is this PR still worth it?) is
+[catch-up](catch-up.md), not this recipe.
+
 **Safety rule:** preview before deleting anything outside `mu3`'s managed state. Never
 force-remove dirty or unlanded worktrees, or delete unmerged branches, without human
-confirmation.
+confirmation. Stop or remove a task-started process or resource only by a **recorded
+handle** — a task id, a PID after checking its command line, or a named DB/branch. Port,
+process name, and pattern are not handles.
 
 ## 1. T3 Code teardown
 

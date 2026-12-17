@@ -3,9 +3,9 @@ name: mu3
 description: >-
   Structure, verification gates and durable history for multi-step, multi-model
   work in T3 Code. Use for crews of delegated agents with a unit DAG, review
-  gates, tournaments, finding triage, 4-rung landing verification, and visual
-  boards (status, next, split, join, land). Never write mu3's DB (no `sqlite3`);
-  read with `mu3 sql "<SELECT>"`, change with a verb.
+  gates, tournaments, finding triage, 4-rung landing verification, stale-work
+  catch-up, and visual boards (status, next, split, join, land). Never write
+  mu3's DB (no `sqlite3`); read with `mu3 sql "<SELECT>"`, change with a verb.
 ---
 
 # mu3
@@ -97,7 +97,8 @@ Run `mu3 guide` for the full CLI cheat sheet (all verbs, flags, exit codes, and 
 - [merge](recipes/merge.md): land finished units, `land check`/`record`
 - [test-health](recipes/test-health.md): gates, pinned-tip verification
 - [split](recipes/split.md): subtasks (DAG) vs wave (shared `--wave`)
-- [course-correct](recipes/course-correct.md): reshape a long job
+- [course-correct](recipes/course-correct.md): reshape a long job; stale-work MODERNIZE/REWORK/CLOSE gate
+- [catch-up](recipes/catch-up.md): re-enter old work — DROP or CONTINUE + ELI5 (not teardown)
 - [remote-workers](recipes/remote-workers.md): placements, `mule`, Linked Env, `link.fetch`
 - [recovery](recipes/recovery.md): `effect resolve`, `plugin reconcile`, `run fetch`
 - [cleanup](recipes/cleanup.md): teardown after `ws close` (T3 tools, `ws archive`, remote workspaces, caches)
@@ -107,5 +108,5 @@ Run `mu3 guide` for the full CLI cheat sheet (all verbs, flags, exit codes, and 
 
 `/mu3-ultracode` full DAG + gates · `/mu3-review` review/audit panel + refute ·
 `/mu3-debug` hypotheses · `/mu3-research` cited claims · `/mu3-tournament` wave judged ·
-`/mu3-sweep` one unit per site · `/mu3-until` loop to a check · `/mu3-cleanup` teardown ·
-visuals: `/mu3-status` `/mu3-next` `/mu3-split` `/mu3-join` `/mu3-land`.
+`/mu3-sweep` one unit per site · `/mu3-until` loop to a check · `/mu3-catch-up` re-enter old work ·
+`/mu3-cleanup` teardown · visuals: `/mu3-status` `/mu3-next` `/mu3-split` `/mu3-join` `/mu3-land`.

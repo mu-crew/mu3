@@ -47,5 +47,5 @@ mu3 next --ws demo                          # follow next[] hints
 
 ## Docs
 
-- **[Slash prompts & recipes](docs/prompts.md)** — all 14 `/mu3-*` workflows and 12 skill recipes
+- **[Slash prompts & recipes](docs/prompts.md)** — all 14 `/mu3-*` workflows and 14 skill recipes
 - **[Specification](docs/SPEC.md)** — 11-table SQLite schema, invariants, 4-rung landing verifier, and 3-seam plugin protocol
