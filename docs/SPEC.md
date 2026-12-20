@@ -143,4 +143,4 @@ All verbs accept `--db <path>` (or `$MU3_DB`); mutations accept `--request-id <i
 
 ## 7. Built-in Skills & Slash Prompts
 
-Shipped embedded in the binary (`skills/mu3/` + `prompts/mu3-*.md`) and installed via `mu3 init`. See [`docs/prompts.md`](prompts.md) for the complete index of all 14 `/mu3-*` slash prompts and 14 recipes.
+Shipped embedded in the binary (`skills/mu3/` + `prompts/mu3-*.md`) and installed via `mu3 init`. See [`docs/prompts.md`](prompts.md) for the complete index of all 6 `/mu3-*` slash prompts and 14 recipes.

@@ -17,6 +17,8 @@ Use when a run is `unknown`/stuck `reserved`, a plugin call crashed, or `mu3 nex
 - **`WORKTREE_GONE`** at dispose: the arm's commits may live only on a branch; recover the worktree or
   dispose `dropped --reason "worktree lost"`. `STATUS_UNOBSERVABLE`: no workspace plugin, use `--allow-dirty` only after checking by hand.
 - **`REMOTE_UNCOLLECTED`:** `mu3 run fetch <run>`.
+- **Stuck `pending` workspace** (after reconciling/resolving any unresolved effects):
+  `mu3 workspace remove <workspace_id> --force --reason "<why>" --request-id <id>`.
 - **Done unit reopened by mistake / closed ws:** `mu3 unit state --ws <ws> <id> open --reason …`,
   `mu3 ws reopen <name> --reason …`.
 - **Never** write the DB (`sqlite3`, raw SQL). Inspect with `mu3 sql "<SELECT>" [--all]`; every

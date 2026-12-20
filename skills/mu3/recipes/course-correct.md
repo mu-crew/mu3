@@ -35,6 +35,7 @@ When the human asked to *catch up* on old work, after this gate follow
 
    ```bash
    mu3 status --ws <ws>
+   mu3 ws stats <ws>
    mu3 sql "SELECT u.local_id, u.kind, u.status, count(r.id) AS runs, sum(r.verdict='fail') AS fails FROM units u JOIN workstreams w ON w.id=u.workstream_id AND w.name='<ws>' LEFT JOIN runs r ON r.unit_id=u.id GROUP BY u.id ORDER BY runs DESC" --all
    mu3 sql "SELECT r.kind, r.status, count(*) FROM runs r JOIN workstreams w ON w.id=r.workstream_id AND w.name='<ws>' GROUP BY 1,2"
    git log --since=<date> --format=%s | cut -d: -f1 | sort | uniq -c

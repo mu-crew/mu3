@@ -98,53 +98,34 @@ pub const PROMPT_FILES: &[Asset] = &[
         content: include_str!("../prompts/mu3-cleanup.md"),
     },
     Asset {
-        rel: "mu3-debug.md",
-        content: include_str!("../prompts/mu3-debug.md"),
-    },
-    Asset {
-        rel: "mu3-join.md",
-        content: include_str!("../prompts/mu3-join.md"),
-    },
-    Asset {
-        rel: "mu3-land.md",
-        content: include_str!("../prompts/mu3-land.md"),
-    },
-    Asset {
         rel: "mu3-next.md",
         content: include_str!("../prompts/mu3-next.md"),
-    },
-    Asset {
-        rel: "mu3-research.md",
-        content: include_str!("../prompts/mu3-research.md"),
     },
     Asset {
         rel: "mu3-review.md",
         content: include_str!("../prompts/mu3-review.md"),
     },
     Asset {
-        rel: "mu3-split.md",
-        content: include_str!("../prompts/mu3-split.md"),
-    },
-    Asset {
         rel: "mu3-status.md",
         content: include_str!("../prompts/mu3-status.md"),
-    },
-    Asset {
-        rel: "mu3-sweep.md",
-        content: include_str!("../prompts/mu3-sweep.md"),
-    },
-    Asset {
-        rel: "mu3-tournament.md",
-        content: include_str!("../prompts/mu3-tournament.md"),
     },
     Asset {
         rel: "mu3-ultracode.md",
         content: include_str!("../prompts/mu3-ultracode.md"),
     },
-    Asset {
-        rel: "mu3-until.md",
-        content: include_str!("../prompts/mu3-until.md"),
-    },
+];
+
+/// Retired prompt names removed in the 14→6 trim; `mu3 init` prunes these and `mu3 doctor`
+/// flags them so upgrades do not leave stale slash commands or Grok/Muse prompt-skills behind.
+pub const RETIRED_PROMPTS: &[&str] = &[
+    "mu3-debug",
+    "mu3-join",
+    "mu3-land",
+    "mu3-research",
+    "mu3-split",
+    "mu3-sweep",
+    "mu3-tournament",
+    "mu3-until",
 ];
 
 /// Harnesses `mu3 init` knows about (same set as `run reserve --harness`).
@@ -367,6 +348,34 @@ pub fn harness_install_files(home: &Path, harness: &str) -> Vec<Planned> {
     files
 }
 
+/// Retired prompt files / prompt-skill directories that may remain from older `mu3 init` runs.
+pub fn harness_retired_paths(home: &Path, harness: &str) -> Vec<PathBuf> {
+    let Some(l) = layout(harness) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    if let Some(dir) = l.prompt_dir {
+        for name in RETIRED_PROMPTS {
+            paths.push(home.join(dir).join(format!("{name}.md")));
+        }
+    }
+    if let Some(parent) = l.prompt_skill_parent {
+        for name in RETIRED_PROMPTS {
+            paths.push(home.join(parent).join(name));
+        }
+    }
+    paths
+}
+
+/// Retired prompt paths across all requested harnesses.
+pub fn retired_paths(home: &Path, harnesses: &[&str]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for h in harnesses {
+        paths.extend(harness_retired_paths(home, h));
+    }
+    paths
+}
+
 /// Every file to install: the shared skill dir plus each requested harness's skill/prompts.
 pub fn plan(home: &Path, harnesses: &[&str]) -> Vec<Planned> {
     let mut files = shared_skill_files(home);
@@ -418,15 +427,37 @@ fn write_atomic(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-/// Outcome of [`install`]. In a dry run `written`/`updated` stay empty and the
-/// `would_*` lists carry the plan instead.
+/// Outcome of [`install`] + [`prune`]. In a dry run `written`/`updated`/`removed` stay empty
+/// and the `would_*` lists carry the plan instead.
 #[derive(Debug, Default)]
 pub struct InstallReport {
     pub written: Vec<PathBuf>,
     pub updated: Vec<PathBuf>,
+    pub removed: Vec<PathBuf>,
     pub would_write: Vec<PathBuf>,
     pub would_update: Vec<PathBuf>,
+    pub would_remove: Vec<PathBuf>,
     pub unchanged: usize,
+}
+
+/// Remove (or, with `dry_run`, only plan to remove) any existing retired prompt files or
+/// prompt-skill directories in `paths`.
+pub fn prune(paths: &[PathBuf], dry_run: bool, rep: &mut InstallReport) -> Result<()> {
+    for p in paths {
+        let Ok(meta) = fs::symlink_metadata(p) else {
+            continue;
+        };
+        if dry_run {
+            rep.would_remove.push(p.clone());
+        } else if meta.is_dir() {
+            fs::remove_dir_all(p)?;
+            rep.removed.push(p.clone());
+        } else {
+            fs::remove_file(p)?;
+            rep.removed.push(p.clone());
+        }
+    }
+    Ok(())
 }
 
 /// Install (or, with `dry_run`, only plan) every file in `files`.
@@ -492,9 +523,27 @@ mod tests {
         let pi = render_prompt("pi", "Goal: $@");
         assert_eq!(pi, "Goal: $@");
 
+        for prompt in PROMPT_FILES {
+            let name = prompt.rel.strip_suffix(".md").unwrap();
+            let skill = render_prompt_as_skill(name, prompt.content)
+                .unwrap_or_else(|| panic!("prompt {} failed render_prompt_as_skill", prompt.rel));
+            assert!(skill.contains("disable-model-invocation: true"));
+            assert!(!skill.contains("$@"), "unexpanded $@ in {}", prompt.rel);
+            assert!(
+                !skill.contains("${@:-"),
+                "unexpanded ${{@:- in {}",
+                prompt.rel
+            );
+        }
+        for retired in RETIRED_PROMPTS {
+            let rel = format!("{retired}.md");
+            assert!(
+                !PROMPT_FILES.iter().any(|p| p.rel == rel),
+                "RETIRED_PROMPTS overlaps active PROMPT_FILES: {rel}"
+            );
+        }
         let sample = include_str!("../prompts/mu3-review.md");
         let skill = render_prompt_as_skill("mu3-review", sample).unwrap();
-        assert!(skill.contains("disable-model-invocation: true"));
         assert!(skill.contains(&format!(
             "Target: {PROMPT_ARGUMENT}, else the uncommitted changes in this repo"
         )));

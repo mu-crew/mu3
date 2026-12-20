@@ -1,6 +1,6 @@
 # Visuals
 
-Inline boards for `/mu3-status`, `/mu3-next`, `/mu3-split`, `/mu3-join`, `/mu3-land`, rendered in
+Inline boards for `/mu3-status` and `/mu3-next` (plus on-demand `split`, `join`, and `land` layouts), rendered in
 T3 Code with `html_preview` (check) then `html_render` (show). Every layout below is a **loose
 starting point**: reshape, drop panels, or drill in when asked. Never rebuild a transcript viewer;
 link the T3 thread instead (`runs.external_thread_id`).
@@ -61,7 +61,7 @@ Handoff: `drill <id>`, `join <wave>`, `land <unit>`.
 Priority-grouped queue from `mu3 next`; **one card per undisposed wave, not per arm**. Groups:
 1 human needed · 2 undisposed arms · 3 stale/unknown/stuck runs · 4 ready to land/close · 5 ready work.
 Card: `#n`, workstream, age, summary, suggested action (the item's `hint.argv`). Collapse empty groups.
-Handoff: `drill #2` (status), `join #1`, `answer #3: <text>` (you run `mu3 log add --kind human_resolved --ref-seq <seq>`),
+Handoff: `drill #2` (status), `join #1`, `answer #3: <text>` (you run `mu3 log add --ws <ws> --kind human_resolved --ref-seq <seq> --body "<text>"`),
 `go #5` (you run the hint).
 
 ## split

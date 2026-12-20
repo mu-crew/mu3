@@ -1,23 +1,27 @@
 # Slash prompts and recipes
 
-`mu3 init` installs the embedded Agent Skill (`skills/mu3/` into `~/.agents/skills/mu3` and detected harness skill dirs) and all 14 slash prompts (`prompts/mu3-*.md`): native slash files for `pi`, `claude`, and `codex`; on **Grok** and **Muse**, each prompt is also a user-invoked skill (`~/.grok/skills/mu3-<name>/SKILL.md`, `~/.muse/skills/mu3-<name>/SKILL.md`) with `disable-model-invocation`, matching terminal `mu`'s Grok pattern. `mu3 doctor` verifies the shared skill and, for every harness whose config directory exists, those harness-specific copies and prompts.
+`mu3 init` installs the embedded Agent Skill (`skills/mu3/` into `~/.agents/skills/mu3` and detected harness skill dirs) and all 6 slash prompts (`prompts/mu3-*.md`): native slash files for `pi`, `claude`, and `codex`; on **Grok** and **Muse**, each prompt is also a user-invoked skill (`~/.grok/skills/mu3-<name>/SKILL.md`, `~/.muse/skills/mu3-<name>/SKILL.md`) with `disable-model-invocation`, matching terminal `mu`'s Grok pattern. `mu3 doctor` verifies the shared skill and, for every harness whose config directory exists, those harness-specific copies and prompts.
 
 ## Slash prompts
 
+### Workflows
+
 | Prompt | What it does |
 |---|---|
-| `/mu3-ultracode` | Full DAG, parallel `delegate_task` worktrees, cross-family review gates, merge batch, 4-rung land |
+| `/mu3-ultracode` | Main entrypoint: full DAG, parallel `delegate_task` worktrees, cross-family review gates, merge batch, 4-rung land |
 | `/mu3-review` | Multi-model review or find-refute-synthesize audit panel with typed verdicts |
-| `/mu3-debug` | Parallel root-cause hypotheses |
-| `/mu3-research` | Cited, claim-checked research |
-| `/mu3-tournament` | Competing arms in one `--wave`, judged, every arm disposed |
-| `/mu3-sweep` | One unit per site across a codebase |
-| `/mu3-until` | Loop until a verification check is clean |
+
+### Visual boards
+
+| Prompt | What it does |
+|---|---|
 | `/mu3-status` | Inline workstream board and interactive SVG DAG |
 | `/mu3-next` | Cross-workstream attention triage |
-| `/mu3-split` | Plan subtasks (DAG) or a wave, preview, then launch |
-| `/mu3-join` | Side-by-side wave/finding triage with a **Copy reply** handoff |
-| `/mu3-land` | 4-rung landing ladder and Close Guard checklist |
+
+### Lifecycle
+
+| Prompt | What it does |
+|---|---|
 | `/mu3-catch-up` | Re-enter old work: DROP or CONTINUE, modernize if needed, ELI5 handoff |
 | `/mu3-cleanup` | Post-workstream teardown (worktrees, `/tmp` scratch, caches, remote workspaces, refs, T3 state) |
 

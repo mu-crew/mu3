@@ -35,8 +35,10 @@ and `mu3-plugin-mule` manages the remote checkout and commit collection:
 ```bash
 mu3 plugin add mule -- /abs/path/to/mu3-plugin-mule
 mu3 host add build --plugin mule --host-ref build --repo /remote/path/to/repo
+# or for an ephemeral plugin-provisioned host:
+# mu3 host acquire build --plugin <plugin> [--repo <repo>] [--params-json <json>] --request-id <id>
 mu3 host check build
-mu3 workspace prepare --ws <ws> --plugin mule --host build --repo /remote/path/to/repo --base-sha <sha> [--branch B]
+mu3 workspace prepare --ws <ws> --plugin mule --host build --repo /remote/path/to/repo --base-sha <sha> [--branch B] --request-id <id>
 mu3 run reserve --ws <ws> --unit <id> --placement remote_workspace --host build --workspace-id <ws-id> --harness claude
 ```
 

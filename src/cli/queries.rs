@@ -145,7 +145,9 @@ pub(crate) fn init_cmd(a: &InitArgs) -> Result<Out> {
         .filter(|h| detected.contains(h) || requested.contains(h))
         .collect();
     let files = assets::plan(&home, &harnesses);
-    let rep = assets::install(&files, a.dry_run)?;
+    let mut rep = assets::install(&files, a.dry_run)?;
+    let retired = assets::retired_paths(&home, &harnesses);
+    assets::prune(&retired, a.dry_run, &mut rep)?;
     let paths = |v: &[PathBuf]| {
         v.iter()
             .map(|p| p.display().to_string())
@@ -156,7 +158,10 @@ pub(crate) fn init_cmd(a: &InitArgs) -> Result<Out> {
         next.push(hint!("No harness config dir found under $HOME; install for every harness"; "init", "--harness", "all"));
     }
     if a.dry_run {
-        if !rep.would_write.is_empty() || !rep.would_update.is_empty() {
+        if !rep.would_write.is_empty()
+            || !rep.would_update.is_empty()
+            || !rep.would_remove.is_empty()
+        {
             let mut argv = vec!["init".to_string()];
             if !a.harness.is_empty() {
                 argv.push("--harness".into());
@@ -178,8 +183,10 @@ pub(crate) fn init_cmd(a: &InitArgs) -> Result<Out> {
             "harnesses": harnesses,
             "written": paths(&rep.written),
             "updated": paths(&rep.updated),
+            "removed": paths(&rep.removed),
             "would_write": paths(&rep.would_write),
             "would_update": paths(&rep.would_update),
+            "would_remove": paths(&rep.would_remove),
             "unchanged_count": rep.unchanged,
         }),
         next,

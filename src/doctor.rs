@@ -413,6 +413,7 @@ fn check_harness_assets(home: Option<&Path>, rep: &mut Report) -> Result<()> {
     let mut harnesses: Vec<Value> = Vec::new();
     let mut missing_total = 0usize;
     let mut outdated_total = 0usize;
+    let mut retired_total = 0usize;
     for h in &detected {
         let files = assets::harness_install_files(home, h);
         let mut missing = Vec::new();
@@ -424,20 +425,28 @@ fn check_harness_assets(home: Option<&Path>, rep: &mut Report) -> Result<()> {
                 FileState::Outdated => outdated.push(f.path.display().to_string()),
             }
         }
+        let retired: Vec<String> = assets::harness_retired_paths(home, h)
+            .into_iter()
+            .filter(|p| p.symlink_metadata().is_ok())
+            .map(|p| p.display().to_string())
+            .collect();
         missing_total += missing.len();
         outdated_total += outdated.len();
+        retired_total += retired.len();
         harnesses.push(json!({
             "harness": h,
             "files": files.len(),
             "missing": missing.len(),
             "outdated": outdated.len(),
+            "retired": retired.len(),
             "missing_paths": missing,
             "outdated_paths": outdated,
+            "retired_paths": retired,
         }));
     }
-    let ok = missing_total == 0 && outdated_total == 0;
+    let ok = missing_total == 0 && outdated_total == 0 && retired_total == 0;
     if !ok {
-        let (code, msg) = if missing_total > 0 && outdated_total == 0 {
+        let (code, msg) = if missing_total > 0 && outdated_total == 0 && retired_total == 0 {
             (
                 "HARNESS_ASSETS_INCOMPLETE",
                 format!(
@@ -445,7 +454,7 @@ fn check_harness_assets(home: Option<&Path>, rep: &mut Report) -> Result<()> {
                     detected.join(", ")
                 ),
             )
-        } else if outdated_total > 0 && missing_total == 0 {
+        } else if outdated_total > 0 && missing_total == 0 && retired_total == 0 {
             (
                 "HARNESS_ASSETS_OUTDATED",
                 format!(
@@ -453,11 +462,19 @@ fn check_harness_assets(home: Option<&Path>, rep: &mut Report) -> Result<()> {
                     detected.join(", ")
                 ),
             )
+        } else if retired_total > 0 && missing_total == 0 && outdated_total == 0 {
+            (
+                "HARNESS_ASSETS_RETIRED",
+                format!(
+                    "{retired_total} retired prompt(s) still installed for detected harness(es): {}",
+                    detected.join(", ")
+                ),
+            )
         } else {
             (
                 "HARNESS_ASSETS_STALE",
                 format!(
-                    "{missing_total} missing and {outdated_total} outdated harness file(s) ({})",
+                    "{missing_total} missing, {outdated_total} outdated, and {retired_total} retired harness file(s) ({})",
                     detected.join(", ")
                 ),
             )
@@ -470,7 +487,7 @@ fn check_harness_assets(home: Option<&Path>, rep: &mut Report) -> Result<()> {
         );
         rep.next.push(NextHint::new(
             ["mu3", "init"],
-            "Install or refresh harness skill copies and slash prompts",
+            "Install, refresh, or prune harness skill copies and slash prompts",
         ));
     }
     rep.check(
@@ -481,6 +498,7 @@ fn check_harness_assets(home: Option<&Path>, rep: &mut Report) -> Result<()> {
             "harnesses": harnesses,
             "missing": missing_total,
             "outdated": outdated_total,
+            "retired": retired_total,
         }),
     );
     Ok(())

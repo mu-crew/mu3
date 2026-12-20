@@ -27,7 +27,7 @@ Rerun `mu3 init` after upgrading. Run `mu3 guide` for the live CLI reference.
 
 ## Usage
 
-In T3 Code, invoke `/mu3-ultracode <goal>` to drive a full DAG with parallel worktrees, cross-family review gates, and verified landing — or `/mu3-status`, `/mu3-next`, `/mu3-tournament`, `/mu3-join`, `/mu3-land` anytime.
+In T3 Code, invoke `/mu3-ultracode <goal>` to drive a full DAG with parallel worktrees, cross-family review gates, and verified landing — or `/mu3-review`, `/mu3-status`, `/mu3-next`, `/mu3-catch-up`, `/mu3-cleanup` anytime.
 
 ```sh
 mu3 ws init demo --repo .
@@ -47,5 +47,5 @@ mu3 next --ws demo                          # follow next[] hints
 
 ## Docs
 
-- **[Slash prompts & recipes](docs/prompts.md)** — all 14 `/mu3-*` workflows and 14 skill recipes
+- **[Slash prompts & recipes](docs/prompts.md)** — all 6 `/mu3-*` slash prompts and 14 skill recipes
 - **[Specification](docs/SPEC.md)** — 11-table SQLite schema, invariants, 4-rung landing verifier, and 3-seam plugin protocol

@@ -17,7 +17,7 @@ process name, and pattern are not handles.
 
 - **Delegates:** stop any leftover or superseded child runs with `task_cancel` (never
   `t3_thread_interrupt` on a `childThreadId`), then `mu3 run settle <id> --status cancelled`.
-- **Schedules:** if you set up a keep-driving loop (`/mu3-until`, long workstream), call
+- **Schedules:** if you set up a keep-driving watchdog on a long workstream, call
   `delete_scheduled_task` once the stop rule holds.
 - **PRs & previews:** call `unwatch_pull_request` on any PR you watched,
   `unlink_pull_requests({ states: ["merged", "closed"] })` if asked to tidy PR links, and
@@ -42,6 +42,7 @@ process name, and pattern are not handles.
   ```bash
   mu3 workspace list --ws <ws>
   mu3 workspace remove <workspace_id> --request-id <id>
+  # stuck pending workspace (after resolving effects): add --force --reason "<why>"
   ```
 - **Ephemeral hosts:** drain, then release (with `--request-id`):
   ```bash

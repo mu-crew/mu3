@@ -9,4 +9,4 @@ Decide DROP or CONTINUE from live evidence (forge + default branch + mu3 status 
 ws is involved). On DROP: close only our PRs/issues, notify a teammate if handing off,
 clean by recorded handle, settle the thread. On CONTINUE: run course-correct's stale-work
 gate, then leave an unsettled ELI5 (What this is / Where it's at / What's left / Next step).
-Do not run `recipes/cleanup.md` unless the workstream is already closed.
+Do not jump to `recipes/cleanup.md` before deciding DROP (or unless the workstream is already closed).

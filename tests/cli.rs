@@ -1912,11 +1912,11 @@ fn init_installs_embedded_skills_and_prompts_idempotently() {
 
     // Dry run: plans everything, writes nothing.
     let r = init(&["--dry-run"]);
-    // shared (15) + pi prompts (14) + claude skill (15) + claude commands (14)
+    // shared (15) + pi prompts (6) + claude skill (15) + claude commands (6)
     assert_eq!(r.data()["dry_run"], true);
     assert_eq!(
         r.data()["would_write"].as_array().unwrap().len(),
-        58,
+        42,
         "{}",
         r.raw
     );
@@ -1932,7 +1932,7 @@ fn init_installs_embedded_skills_and_prompts_idempotently() {
     let r = init(&[]);
     assert_eq!(
         r.data()["written"].as_array().unwrap().len(),
-        58,
+        42,
         "{}",
         r.raw
     );
@@ -1967,7 +1967,7 @@ fn init_installs_embedded_skills_and_prompts_idempotently() {
                     .starts_with("mu3-")
             })
             .count();
-        assert_eq!(n, 14, "{dir}");
+        assert_eq!(n, 6, "{dir}");
     }
     // Undetected harnesses are left alone; Pi gets prompts only; no stray temp files or hooks.
     assert!(
@@ -1987,7 +1987,7 @@ fn init_installs_embedded_skills_and_prompts_idempotently() {
         r.raw
     );
     assert_eq!(r.data()["updated"].as_array().unwrap().len(), 0);
-    assert_eq!(r.data()["unchanged_count"], 58);
+    assert_eq!(r.data()["unchanged_count"], 42);
 
     // A drifted file is updated (and only that file); --dry-run reports it as would_update.
     let victim = home.join(".claude/commands/mu3-next.md");
@@ -2003,7 +2003,7 @@ fn init_installs_embedded_skills_and_prompts_idempotently() {
         strings(&r.data()["updated"]),
         vec![victim.display().to_string()]
     );
-    assert_eq!(r.data()["unchanged_count"], 57);
+    assert_eq!(r.data()["unchanged_count"], 41);
 
     // Explicit --harness adds harnesses whose config dir does not exist yet.
     let r = init(&["--harness", "codex,muse"]);
@@ -2013,7 +2013,7 @@ fn init_installs_embedded_skills_and_prompts_idempotently() {
     );
     assert_eq!(
         r.data()["written"].as_array().unwrap().len(),
-        15 + 14 + 15 + 14,
+        15 + 6 + 15 + 6,
         "{}",
         r.raw
     );
@@ -2026,6 +2026,77 @@ fn init_installs_embedded_skills_and_prompts_idempotently() {
     let r = run_bin_in(&e, Some(&home), &["init", "--harness", "vim"]);
     assert_eq!(r.code, 1, "{}", r.raw);
     assert!(!e.db.exists());
+}
+
+#[test]
+fn init_prunes_retired_prompts_and_doctor_flags_them() {
+    let e = env();
+    let home = home_with(&e, &[".pi/agent", ".claude", ".muse"]);
+    let r = run_bin_in(&e, Some(&home), &["init"]);
+    assert_eq!(r.code, 0, "{}", r.raw);
+
+    // Seed retired prompts (slash files + Muse prompt-skill dir) and a custom user file.
+    let retired_pi = home.join(".pi/agent/prompts/mu3-debug.md");
+    let retired_claude = home.join(".claude/commands/mu3-land.md");
+    let retired_muse_dir = home.join(".muse/skills/mu3-tournament");
+    let custom_claude = home.join(".claude/commands/mu3-custom.md");
+    fs::write(&retired_pi, "old debug").unwrap();
+    fs::write(&retired_claude, "old land").unwrap();
+    fs::create_dir_all(&retired_muse_dir).unwrap();
+    fs::write(retired_muse_dir.join("SKILL.md"), "old tournament").unwrap();
+    fs::write(&custom_claude, "user prompt").unwrap();
+
+    // Doctor flags the retired prompts and hints `mu3 init`.
+    let r = run_bin_in(&e, Some(&home), &["doctor"]);
+    assert_eq!(r.code, 0, "{}", r.raw);
+    assert_eq!(r.data()["healthy"], false, "{}", r.raw);
+    let issues = r.data()["issues"].as_array().unwrap();
+    assert!(
+        issues.iter().any(|i| i["code"] == "HARNESS_ASSETS_RETIRED"),
+        "{}",
+        r.raw
+    );
+    let harness_check = r.data()["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "harness_assets")
+        .unwrap();
+    assert_eq!(harness_check["detail"]["retired"], 3, "{}", r.raw);
+
+    // Dry-run plans removal without deleting anything.
+    let r = run_bin_in(&e, Some(&home), &["init", "--dry-run"]);
+    assert_eq!(r.code, 0, "{}", r.raw);
+    assert_eq!(
+        strings(&r.data()["would_remove"]),
+        vec![
+            retired_pi.display().to_string(),
+            retired_claude.display().to_string(),
+            retired_muse_dir.display().to_string(),
+        ]
+    );
+    assert!(retired_pi.exists() && retired_claude.exists() && retired_muse_dir.exists());
+
+    // Real init removes only the retired paths and preserves custom user files.
+    let r = run_bin_in(&e, Some(&home), &["init"]);
+    assert_eq!(r.code, 0, "{}", r.raw);
+    assert_eq!(
+        strings(&r.data()["removed"]),
+        vec![
+            retired_pi.display().to_string(),
+            retired_claude.display().to_string(),
+            retired_muse_dir.display().to_string(),
+        ]
+    );
+    assert!(!retired_pi.exists());
+    assert!(!retired_claude.exists());
+    assert!(!retired_muse_dir.exists());
+    assert_eq!(fs::read_to_string(&custom_claude).unwrap(), "user prompt");
+
+    // Doctor is healthy again.
+    let r = run_bin_in(&e, Some(&home), &["doctor"]);
+    assert_eq!(r.code, 0, "{}", r.raw);
+    assert_eq!(r.data()["healthy"], true, "{}", r.raw);
 }
 
 #[test]

@@ -102,11 +102,19 @@ Run `mu3 guide` for the full CLI cheat sheet (all verbs, flags, exit codes, and 
 - [remote-workers](recipes/remote-workers.md): placements, `mule`, Linked Env, `link.fetch`
 - [recovery](recipes/recovery.md): `effect resolve`, `plugin reconcile`, `run fetch`
 - [cleanup](recipes/cleanup.md): teardown after `ws close` (T3 tools, `ws archive`, remote workspaces, caches)
-- [visuals](recipes/visuals.md): `/mu3-status|next|split|join|land` inline boards
+- [visuals](recipes/visuals.md): `/mu3-status`, `/mu3-next`, and on-demand split/join/land inline boards
 
-## Patterns (prompts)
+## Slash prompts
 
-`/mu3-ultracode` full DAG + gates · `/mu3-review` review/audit panel + refute ·
-`/mu3-debug` hypotheses · `/mu3-research` cited claims · `/mu3-tournament` wave judged ·
-`/mu3-sweep` one unit per site · `/mu3-until` loop to a check · `/mu3-catch-up` re-enter old work ·
-`/mu3-cleanup` teardown · visuals: `/mu3-status` `/mu3-next` `/mu3-split` `/mu3-join` `/mu3-land`.
+`/mu3-ultracode` full DAG + gates (main entrypoint) · `/mu3-review` review/audit panel + refute ·
+`/mu3-status` workstream board · `/mu3-next` attention queue · `/mu3-catch-up` re-enter old work ·
+`/mu3-cleanup` teardown.
+
+## Patterns
+
+- **tournament:** competing `--wave` arms, pair-judged, one `kept` winner ([split](recipes/split.md#wave))
+- **debug:** parallel `--kind explore` hypotheses (`PREDICTS:`), refute survivors, fix what holds ([split](recipes/split.md#wave), [findings](recipes/findings.md))
+- **research:** `--kind explore` angles (`CLAIM:` + source/quote), refute each, separate `unverified` ([split](recipes/split.md#wave), [findings](recipes/findings.md))
+- **sweep:** enumerate sites → one `work` unit per site + stop rule to zero ([split](recipes/split.md#sweeps))
+- **until / loop:** `ws init <ws> --stop-rule` + upfront no-progress threshold in `brief` ([orchestrator-loop](recipes/orchestrator-loop.md))
+- **split / join / land boards:** inline plan, wave-dispose, or landing-ladder visuals ([visuals](recipes/visuals.md))

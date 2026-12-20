@@ -7,13 +7,14 @@ For dispatch, verification and landing. Any harness in T3 Code can run it.
 ```bash
 mu3 ws init <ws> --repo <repo> --stop-rule "<checkable condition>"
 mu3 unit add --ws <ws> goal "<goal>" --kind goal
-mu3 unit add --ws <ws> a "<unit a>"          # kind work, deliverable code
-mu3 unit edge --ws <ws> a goal               # a blocks goal (blocker, blocked)
-mu3 unit edge --ws <ws> a b                  # a blocks b
+mu3 unit add --ws <ws> a "<unit a>" --before goal   # kind work, deliverable code (inline edge)
+mu3 unit edge --ws <ws> a b                         # or wire edges separately: a blocks b
 ```
 
 Put the criteria, stop rule and concurrency ceiling (`CONCURRENCY: 4`) in the goal's
-`mu3 log add --kind brief` event. Share common context there; unit briefs only add what differs.
+`mu3 log add --kind brief` event. For fix/check loops, also write an upfront no-progress rule
+(e.g. two rounds with no drop in failures: stop and `human_needed`). Share common context
+there; unit briefs only add what differs.
 
 ## Each turn
 
