@@ -1,6 +1,6 @@
 {
   "name": "@mu-crew/mu3-darwin-arm64",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "mu3 binary for macOS arm64",
   "license": "MIT",
   "repository": {

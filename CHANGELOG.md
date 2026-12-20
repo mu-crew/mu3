@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.4
+
+### Changed
+
+- Trim human-exposed `/mu3-*` slash prompts from 14 to the core 6 (`/mu3-ultracode`,
+  `/mu3-review`, `/mu3-status`, `/mu3-next`, `/mu3-catch-up`, `/mu3-cleanup`),
+  keeping all 14 underlying recipes and adding a terse `## Patterns` routing
+  section in `SKILL.md` for tournament, debug, research, sweep, until, and
+  on-demand split/join/land boards.
+- `mu3 init`: prune the 8 retired prompt files and Grok/Muse prompt-skill
+  directories via an explicit `RETIRED_PROMPTS` allowlist (preserving custom
+  user `mu3-*` files), reporting `removed` / `would_remove`.
+- `mu3 doctor`: detect leftover retired prompts/skills and flag
+  `HARNESS_ASSETS_RETIRED` (or `HARNESS_ASSETS_STALE` when mixed) with a
+  `mu3 init` hint.
+- Fold debug (`PREDICTS:`), research (`CLAIM:` + separate `unverified` list),
+  and loop upfront no-progress rules into `recipes/split.md` and
+  `recipes/orchestrator-loop.md`.
+
+### Fixed
+
+- Fix `prompts/mu3-next.md` zero-arg placeholder expansion, `prompts/mu3-catch-up.md`
+  cleanup wording, `prompts/mu3-review.md` duplication, `recipes/visuals.md`
+  `log add` required flags, and CLI/doc drift in `recipes/{cleanup,recovery,remote-workers,course-correct}.md`
+  and `docs/prompts.md`.
+
 ## 0.2.3
 
 ### Added
