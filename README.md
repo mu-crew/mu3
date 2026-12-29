@@ -11,10 +11,12 @@ T3 Code owns threads, `delegate_task`, primary worktrees, Linked Environments, a
 ## Install
 
 ```sh
-npm i -g @mu-crew/mu3
-# or via mise: mise use -g npm:@mu-crew/mu3   (or mise use -g github:mu-crew/mu3)
-# or via Nix:  nix profile add github:mu-crew/mu3
+brew install martintrojer/tap/mu3
+# or: npm i -g @mu-crew/mu3
+# or: nix profile install github:mu-crew/mu3
 ```
+
+See [docs/INSTALL.md](docs/INSTALL.md) for Debian/Ubuntu APT, Fedora/EPEL Copr, Arch Linux Pacman, mise, Cargo, and release tarballs.
 
 Install the embedded Agent Skill and `/mu3-*` slash prompts, then check your setup:
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.5
+
+### Added
+
+- Multi-channel release packaging and automated publishing for Homebrew, Debian/Ubuntu APT, Arch Linux Pacman, and Fedora/EPEL Copr (plus release `.deb` packages and `docs/INSTALL.md`).
+
 ## 0.2.4
 
 ### Changed
