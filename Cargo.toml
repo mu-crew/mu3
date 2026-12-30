@@ -39,6 +39,7 @@ thiserror = "2.0"
 uuid = { version = "1.11", features = ["v4"] }
 
 [dev-dependencies]
+rusqlite = { version = "0.32", features = ["trace"] }
 tempfile = "3.14"
 
 # Release binaries are what the release workflow ships. Fat LTO with one

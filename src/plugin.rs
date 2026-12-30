@@ -919,8 +919,20 @@ fn now_plus_secs(s: u64) -> String {
 }
 
 /// Startup sweep: any `pending` effect whose deadline has passed is now `unknown`.
+///
+/// Runs before every command, so it checks with a plain read first: an `UPDATE` takes the write
+/// lock even when it matches no row, which would make read commands wait on (or fail behind) a
+/// concurrent writer.
 pub fn sweep_stale_effects(conn: &Connection) -> Result<usize> {
     let now = now_utc();
+    let any_expired: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM effects WHERE status='pending' AND deadline_at < ?1)",
+        params![now],
+        |r| r.get(0),
+    )?;
+    if !any_expired {
+        return Ok(0);
+    }
     let n = conn.execute(
         "UPDATE effects SET status='unknown', updated_at=?1 WHERE status='pending' AND deadline_at < ?1",
         params![now],

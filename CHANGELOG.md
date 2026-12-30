@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `mu3 next`, `mu3 status` and the Close Guard no longer scan whole tables for every unit.
+  Existing databases gain three lookup indexes on open when writable (deferring gracefully if
+  locked, read-only, or full); `user_version` is unchanged, so older `mu3` binaries keep working
+  on the same database.
+- `mu3 status --section summary` and `--section dag` no longer load the full snapshot or the wide
+  run list (with each run's `summary` and `evidence`). Output is unchanged.
+
+### Fixed
+
+- Read commands on indexed databases no longer take the write lock when no pending effect has
+  expired, so they do not wait for, or fail behind, another writer. When one has expired, the
+  startup sweep still writes.
+
 ## 0.2.5
 
 ### Added

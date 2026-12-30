@@ -286,42 +286,32 @@ fn wsp_row(r: &Row<'_>) -> rusqlite::Result<WorkspaceRecord> {
 }
 
 fn ws_by_id(conn: &Connection, id: i64) -> Result<Workstream> {
-    conn.query_row(
-        &format!("SELECT {WS_COLS} FROM workstreams WHERE id = ?1"),
-        [id],
-        ws_row,
-    )
-    .optional()?
-    .ok_or_else(|| Mu3Error::NotFound(format!("workstream id {id} not found")))
+    conn.prepare_cached(&format!("SELECT {WS_COLS} FROM workstreams WHERE id = ?1"))?
+        .query_row([id], ws_row)
+        .optional()?
+        .ok_or_else(|| Mu3Error::NotFound(format!("workstream id {id} not found")))
 }
 
 fn unit_by_id(conn: &Connection, id: i64) -> Result<Unit> {
-    conn.query_row(
-        &format!("SELECT {UNIT_COLS} FROM units WHERE id = ?1"),
-        [id],
-        unit_row,
-    )
-    .optional()?
-    .ok_or_else(|| Mu3Error::NotFound(format!("unit id {id} not found")))
+    conn.prepare_cached(&format!("SELECT {UNIT_COLS} FROM units WHERE id = ?1"))?
+        .query_row([id], unit_row)
+        .optional()?
+        .ok_or_else(|| Mu3Error::NotFound(format!("unit id {id} not found")))
 }
 
 fn unit_by_local(conn: &Connection, ws_id: i64, local_id: &str) -> Result<Unit> {
-    conn.query_row(
-        &format!("SELECT {UNIT_COLS} FROM units WHERE workstream_id = ?1 AND local_id = ?2"),
-        params![ws_id, local_id],
-        unit_row,
-    )
+    conn.prepare_cached(&format!(
+        "SELECT {UNIT_COLS} FROM units WHERE workstream_id = ?1 AND local_id = ?2"
+    ))?
+    .query_row(params![ws_id, local_id], unit_row)
     .optional()?
     .ok_or_else(|| Mu3Error::NotFound(format!("unit '{local_id}' not found in workstream")))
 }
 
 fn find_run(conn: &Connection, run_id: &str) -> Result<Option<Run>> {
     Ok(conn
-        .query_row(
-            &format!("SELECT {RUN_COLS} FROM runs WHERE id = ?1"),
-            [run_id],
-            run_row,
-        )
+        .prepare_cached(&format!("SELECT {RUN_COLS} FROM runs WHERE id = ?1"))?
+        .query_row([run_id], run_row)
         .optional()?)
 }
 

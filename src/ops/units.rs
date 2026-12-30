@@ -431,7 +431,7 @@ pub(super) fn unit_db_checks(conn: &Connection, unit: &Unit) -> Result<DbChecks>
     let mut targets = Vec::new();
 
     // 1. direct blockers must be satisfied (parked still blocks).
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT local_id, status FROM units WHERE status NOT IN ('done','rejected','wontfix')
          AND id IN (SELECT blocker_id FROM edges WHERE blocked_id = ?1) ORDER BY id",
     )?;
@@ -450,7 +450,7 @@ pub(super) fn unit_db_checks(conn: &Connection, unit: &Unit) -> Result<DbChecks>
     }
 
     // 2. no in-flight runs.
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, status FROM runs WHERE unit_id = ?1 AND status IN ('reserved','running','unknown') ORDER BY created_at, id",
     )?;
     let inflight: Vec<Value> = qall(&mut stmt, [unit.id], |r| {
@@ -465,7 +465,7 @@ pub(super) fn unit_db_checks(conn: &Connection, unit: &Unit) -> Result<DbChecks>
     }
 
     // 3. no implicit drops.
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, kind, wave FROM runs WHERE unit_id = ?1 AND status = 'done' AND disposition IS NULL
          AND (kind = 'explore' OR (kind = 'work' AND wave IS NOT NULL)) ORDER BY created_at, id",
     )?;
@@ -507,7 +507,7 @@ pub(super) fn unit_db_checks(conn: &Connection, unit: &Unit) -> Result<DbChecks>
 
     // 5. un-superseded fail/refuted verdicts, scoped by subject_sha.
     if let Some(scope) = subject_scope {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             // A verdict with `subject_sha IS NULL` is not pinned to any commit, so for a code
             // unit it counts against the current run too (it must not silently escape).
             // A pass only supersedes a fail of the *same kind* (review pass <-> review fail,
@@ -545,7 +545,7 @@ pub(super) fn unit_db_checks(conn: &Connection, unit: &Unit) -> Result<DbChecks>
 
     // 6 (goal part). done code blockers of goal units must be solidly landed.
     if unit.kind == UnitKind::Goal {
-        let mut stmt = conn.prepare(&format!(
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT {UNIT_COLS} FROM units WHERE status = 'done' AND deliverable = 'code'
              AND id IN (SELECT blocker_id FROM edges WHERE blocked_id = ?1) ORDER BY id"
         ))?;
