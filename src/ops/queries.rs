@@ -49,7 +49,7 @@ pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextIt
 
     // 1. unresolved human_needed
     for ws in &wss {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT e.seq, u.local_id, e.body FROM events e LEFT JOIN units u ON u.id = e.unit_id
              WHERE e.workstream_id = ?1 AND e.kind = 'human_needed'
                AND NOT EXISTS (SELECT 1 FROM events r WHERE r.kind = 'human_resolved' AND r.ref_seq = e.seq)
@@ -77,7 +77,7 @@ pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextIt
 
     // 2. undisposed arms
     for ws in &wss {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT r.id, u.local_id, r.kind, r.wave FROM runs r LEFT JOIN units u ON u.id = r.unit_id
              WHERE r.workstream_id = ?1 AND r.status = 'done' AND r.disposition IS NULL
                AND (r.kind = 'explore' OR (r.kind = 'work' AND r.wave IS NOT NULL))
@@ -117,7 +117,7 @@ pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextIt
 
     // 3. unknown / stuck reserved runs
     for ws in &wss {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT r.id, u.local_id, r.status FROM runs r LEFT JOIN units u ON u.id = r.unit_id
              WHERE r.workstream_id = ?1 AND (r.status = 'unknown' OR (r.status = 'reserved' AND r.created_at < ?2))
              ORDER BY r.created_at, r.rowid",
@@ -169,34 +169,35 @@ pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextIt
         if ws.status != WorkstreamStatus::Open {
             continue;
         }
-        let mut stmt = conn.prepare(&format!(
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT {UNIT_COLS} FROM units WHERE workstream_id = ?1 AND status IN ('open','active') ORDER BY id"
         ))?;
         let units = qall(&mut stmt, [ws.id], unit_row)?;
         for u in units {
             let (v, _targets) = unit_db_checks(conn, &u)?;
-            let has_done_run: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE unit_id = ?1 AND status = 'done')",
-                [u.id],
-                |r| r.get(0),
-            )?;
-            let has_blockers: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM edges WHERE blocked_id = ?1)",
-                [u.id],
-                |r| r.get(0),
-            )?;
+            let has_done_run: bool = conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM runs WHERE unit_id = ?1 AND status = 'done')",
+                )?
+                .query_row([u.id], |r| r.get(0))?;
+            let has_blockers: bool = conn
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM edges WHERE blocked_id = ?1)")?
+                .query_row([u.id], |r| r.get(0))?;
             let evidence_of_work = u.deliverable == Deliverable::Code
                 || has_done_run
                 || (u.kind == UnitKind::Goal && has_blockers);
             if v.is_empty() && evidence_of_work {
                 ready_close.insert(u.id);
                 let needs_landing = if u.deliverable == Deliverable::Code {
-                    let has_landed: bool = conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM landings
-                         WHERE unit_id = ?1 AND run_id = ?2 AND rung IN ('landed','attested'))",
-                        params![u.id, u.current_run_id],
-                        |r| r.get(0),
-                    )?;
+                    let has_landed: bool = conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM landings
+                         WHERE workstream_id = ?3 AND unit_id = ?1 AND run_id = ?2
+                           AND rung IN ('landed','attested'))",
+                        )?
+                        .query_row(params![u.id, u.current_run_id, u.workstream_id], |r| {
+                            r.get(0)
+                        })?;
                     !has_landed
                 } else {
                     false
@@ -253,11 +254,9 @@ pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextIt
                 }
             }
         }
-        let total_units: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM units WHERE workstream_id = ?1",
-            [ws.id],
-            |r| r.get(0),
-        )?;
+        let total_units: i64 = conn
+            .prepare_cached("SELECT COUNT(*) FROM units WHERE workstream_id = ?1")?
+            .query_row([ws.id], |r| r.get(0))?;
         if total_units > 0 {
             let (v, _t) = ws_db_checks(conn, ws)?;
             if v.is_empty() {
@@ -276,7 +275,7 @@ pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextIt
                 });
             }
         }
-        let mut stmt = conn.prepare(&format!(
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT {UNIT_COLS} FROM units WHERE workstream_id = ?1 AND status = 'open'
                AND NOT EXISTS (SELECT 1 FROM edges e JOIN units b ON b.id = e.blocker_id
                                WHERE e.blocked_id = units.id AND b.status NOT IN ('done','rejected','wontfix'))
@@ -338,8 +337,6 @@ pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextIt
     items.sort_by_key(|i| i.priority); // stable: keeps ws/unit/seq order within a priority
     Ok(items)
 }
-
-type WaveKey = (Option<i64>, String);
 
 /// Sections selectable via `mu3 status --section <name>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -542,73 +539,130 @@ pub fn ws_stats(conn: &Connection, ws_name: &str) -> Result<Value> {
     }))
 }
 
-/// Compact progressive-disclosure overview + section counts (default `mu3 status`).
-pub fn status_overview(
+/// `workstream`, `counts` and `sections` of `mu3 status`, computed with aggregate queries only.
+pub fn status_header(
     conn: &Connection,
     ws_name: &str,
     next_items_count: usize,
-) -> Result<(Value, Value)> {
+) -> Result<serde_json::Map<String, Value>> {
     let ws = ws_get(conn, ws_name)?;
-    let units = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {UNIT_COLS} FROM units WHERE workstream_id = ?1 ORDER BY id"
-        ))?;
-        qall(&mut stmt, [ws.id], unit_row)?
-    };
-    let edges = edge_views(conn, ws.id)?;
-    let mut blockers: HashMap<&str, Vec<&str>> = HashMap::new();
-    for e in &edges {
-        blockers
-            .entry(e.blocked.as_str())
-            .or_default()
-            .push(e.blocker.as_str());
-    }
-    let runs = run_list(conn, ws_name, &RunFilter::default())?;
-    let mut latest_work: HashMap<i64, &Run> = HashMap::new();
-    let mut latest_review: HashMap<i64, &Run> = HashMap::new();
-    let mut in_flight = 0usize;
-    let mut open_waves_set: HashSet<(Option<i64>, &str)> = HashSet::new();
-    for r in &runs {
-        if r.status.is_blocking() {
-            in_flight += 1;
-        }
-        if let Some(uid) = r.unit_id {
-            match r.kind {
-                RunKind::Work => {
-                    latest_work.insert(uid, r);
-                }
-                RunKind::Review => {
-                    latest_review.insert(uid, r);
-                }
-                _ => {}
-            }
-        }
-        if matches!(r.kind, RunKind::Work | RunKind::Explore) {
-            if let Some(w) = r.wave.as_deref() {
-                if r.status.is_blocking()
-                    || (r.status == RunStatus::Done && r.disposition.is_none())
-                {
-                    open_waves_set.insert((r.unit_id, w));
-                }
-            }
-        }
-    }
+    let count =
+        |sql: &str| -> Result<i64> { Ok(conn.query_row(sql, [ws.id], |r| r.get::<_, i64>(0))?) };
 
-    let human_count: i64 = conn.query_row(
+    let by_status: Vec<(String, i64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT status, COUNT(*) FROM units WHERE workstream_id = ?1 GROUP BY status",
+        )?;
+        qall(&mut stmt, [ws.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+    };
+    let units_total: i64 = by_status.iter().map(|(_, n)| n).sum();
+    let units_by_status: serde_json::Map<String, Value> =
+        by_status.into_iter().map(|(s, n)| (s, json!(n))).collect();
+    let edges = count("SELECT COUNT(*) FROM edges WHERE workstream_id = ?1")?;
+    let runs_total = count("SELECT COUNT(*) FROM runs WHERE workstream_id = ?1")?;
+    let in_flight = count(
+        "SELECT COUNT(*) FROM runs WHERE workstream_id = ?1
+           AND status IN ('reserved','running','unknown')",
+    )?;
+    let open_waves = count(
+        "SELECT COUNT(*) FROM (
+           SELECT DISTINCT unit_id, wave FROM runs
+           WHERE workstream_id = ?1 AND wave IS NOT NULL AND kind IN ('work','explore')
+             AND (status IN ('reserved','running','unknown')
+                  OR (status = 'done' AND disposition IS NULL)))",
+    )?;
+    let human = count(
         "SELECT COUNT(*) FROM events e WHERE workstream_id = ?1 AND kind = 'human_needed'
            AND NOT EXISTS (SELECT 1 FROM events r WHERE r.kind = 'human_resolved' AND r.ref_seq = e.seq)",
-        [ws.id],
-        |r| r.get(0),
     )?;
 
-    let mut units_by_status: serde_json::Map<String, Value> = serde_json::Map::new();
-    let mut compact_units: Vec<Value> = Vec::with_capacity(units.len());
-    for u in &units {
-        let sc = units_by_status
-            .entry(u.status.as_str().to_string())
-            .or_insert_with(|| json!(0));
-        *sc = json!(sc.as_u64().unwrap_or(0) + 1);
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "workstream".into(),
+        json!({
+            "name": ws.name,
+            "status": ws.status,
+            "repo": ws.repo,
+            "base_ref": ws.base_ref,
+            "target_ref": ws.target_ref,
+        }),
+    );
+    out.insert(
+        "counts".into(),
+        json!({
+            "units_total": units_total,
+            "units_by_status": units_by_status,
+            "edges": edges,
+            "runs_total": runs_total,
+            "runs_in_flight": in_flight,
+            "open_waves": open_waves,
+            "human_needed": human,
+            "next_items": next_items_count,
+        }),
+    );
+    out.insert(
+        "sections".into(),
+        json!({
+            "dag": { "edges": edges },
+            "runs": { "total": runs_total, "in_flight": in_flight },
+            "waves": { "open": open_waves },
+            "human": { "open": human },
+            "next": { "items": next_items_count },
+        }),
+    );
+    Ok(out)
+}
 
+/// The run columns shown on compact `status` units (no `summary`/`evidence`).
+struct CompactRun {
+    id: String,
+    unit_id: i64,
+    kind: RunKind,
+    status: RunStatus,
+    verdict: Option<Verdict>,
+    subject_sha: Option<String>,
+    head_sha: Option<String>,
+    worktree_path: Option<String>,
+}
+
+/// Compact units with blockers and latest work / review / landing (`status`, `--section units|dag`).
+pub fn status_units(conn: &Connection, ws_name: &str) -> Result<Vec<Value>> {
+    let ws = ws_get(conn, ws_name)?;
+    let units = unit_list(conn, ws_name, None)?;
+    let edges = edge_views(conn, ws.id)?;
+    let blockers = blockers_by_unit(&edges);
+    let runs = {
+        let mut stmt = conn.prepare(
+            "SELECT id, unit_id, kind, status, verdict, subject_sha, head_sha, worktree_path
+             FROM runs
+             WHERE workstream_id = ?1 AND unit_id IS NOT NULL AND kind IN ('work','review')
+             ORDER BY created_at, rowid",
+        )?;
+        qall(&mut stmt, [ws.id], |r| {
+            Ok(CompactRun {
+                id: r.get(0)?,
+                unit_id: r.get(1)?,
+                kind: en(&r.get::<_, String>(2)?, RunKind::parse)?,
+                status: en(&r.get::<_, String>(3)?, RunStatus::parse)?,
+                verdict: opt_en(r.get(4)?, Verdict::parse)?,
+                subject_sha: r.get(5)?,
+                head_sha: r.get(6)?,
+                worktree_path: r.get(7)?,
+            })
+        })?
+    };
+    let mut latest_work: HashMap<i64, &CompactRun> = HashMap::new();
+    let mut latest_review: HashMap<i64, &CompactRun> = HashMap::new();
+    for r in &runs {
+        if r.kind == RunKind::Work {
+            latest_work.insert(r.unit_id, r);
+        } else {
+            latest_review.insert(r.unit_id, r);
+        }
+    }
+
+    let mut out = Vec::with_capacity(units.len());
+    for u in &units {
         let landing = landing_latest(conn, u.id, None)?;
         let lw = latest_work.get(&u.id).map(|r| {
             json!({
@@ -633,7 +687,7 @@ pub fn status_overview(
                 "source_sha": l.source_sha,
             })
         });
-        compact_units.push(json!({
+        out.push(json!({
             "local_id": u.local_id,
             "title": u.title,
             "kind": u.kind,
@@ -645,59 +699,100 @@ pub fn status_overview(
             "latest_landing": ll,
         }));
     }
-
-    let counts = json!({
-        "units_total": units.len(),
-        "units_by_status": units_by_status,
-        "edges": edges.len(),
-        "runs_total": runs.len(),
-        "runs_in_flight": in_flight,
-        "open_waves": open_waves_set.len(),
-        "human_needed": human_count,
-        "next_items": next_items_count,
-    });
-
-    let overview = json!({
-        "workstream": {
-            "name": ws.name,
-            "status": ws.status,
-            "repo": ws.repo,
-            "base_ref": ws.base_ref,
-            "target_ref": ws.target_ref,
-        },
-        "counts": counts,
-        "units": compact_units,
-        "sections": {
-            "dag": { "edges": edges.len() },
-            "runs": { "total": runs.len(), "in_flight": in_flight },
-            "waves": { "open": open_waves_set.len() },
-            "human": { "open": human_count },
-            "next": { "items": next_items_count },
-        },
-    });
-    Ok((overview, counts))
+    Ok(out)
 }
 
-/// Full structured snapshot of one workstream (used by `status --section all` and tests).
-pub fn status_snapshot(conn: &Connection, ws_name: &str) -> Result<Value> {
-    let ws = ws_get(conn, ws_name)?;
-    let units = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {UNIT_COLS} FROM units WHERE workstream_id = ?1 ORDER BY id"
-        ))?;
-        qall(&mut stmt, [ws.id], unit_row)?
-    };
-    let edges = edge_views(conn, ws.id)?;
+fn blockers_by_unit(edges: &[EdgeView]) -> HashMap<&str, Vec<&str>> {
     let mut blockers: HashMap<&str, Vec<&str>> = HashMap::new();
-    for e in &edges {
+    for e in edges {
         blockers
             .entry(e.blocked.as_str())
             .or_default()
             .push(e.blocker.as_str());
     }
+    blockers
+}
+
+/// Unresolved `human_needed` events, oldest first.
+pub fn status_human_needed(conn: &Connection, ws_name: &str) -> Result<Vec<Event>> {
+    let ws = ws_get(conn, ws_name)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {EVENT_COLS} FROM events e WHERE workstream_id = ?1 AND kind = 'human_needed'
+           AND NOT EXISTS (SELECT 1 FROM events r WHERE r.kind = 'human_resolved' AND r.ref_seq = e.seq)
+         ORDER BY seq"
+    ))?;
+    qall(&mut stmt, [ws.id], event_row)
+}
+
+/// Waves with arms (work|explore) still in flight or awaiting disposition, with all their arms.
+pub fn status_open_waves(conn: &Connection, ws_name: &str) -> Result<Vec<Value>> {
+    struct Wave {
+        unit_id: Option<i64>,
+        unit: Option<String>,
+        name: String,
+        pending: usize,
+        arms: Vec<Value>,
+    }
+    let ws = ws_get(conn, ws_name)?;
+    let mut stmt = conn.prepare(
+        "SELECT r.unit_id, u.local_id, r.wave, r.id, r.kind, r.status, r.disposition, r.head_sha
+         FROM runs r LEFT JOIN units u ON u.id = r.unit_id
+         WHERE r.workstream_id = ?1 AND r.wave IS NOT NULL AND r.kind IN ('work','explore')
+         ORDER BY r.created_at, r.rowid",
+    )?;
+    let mut rows = stmt.query([ws.id])?;
+    let mut waves: Vec<Wave> = Vec::new();
+    while let Some(r) = rows.next()? {
+        let unit_id: Option<i64> = r.get(0)?;
+        let name: String = r.get(2)?;
+        let kind = en(&r.get::<_, String>(4)?, RunKind::parse)?;
+        let status = en(&r.get::<_, String>(5)?, RunStatus::parse)?;
+        let disposition = opt_en(r.get(6)?, Disposition::parse)?;
+        let i = match waves
+            .iter()
+            .position(|w| w.unit_id == unit_id && w.name == name)
+        {
+            Some(i) => i,
+            None => {
+                waves.push(Wave {
+                    unit_id,
+                    unit: r.get(1)?,
+                    name,
+                    pending: 0,
+                    arms: Vec::new(),
+                });
+                waves.len() - 1
+            }
+        };
+        if status.is_blocking() || (status == RunStatus::Done && disposition.is_none()) {
+            waves[i].pending += 1;
+        }
+        waves[i].arms.push(json!({
+            "run_id": r.get::<_, String>(3)?, "kind": kind, "status": status,
+            "disposition": disposition, "head_sha": r.get::<_, Option<String>>(7)?,
+        }));
+    }
+    Ok(waves
+        .into_iter()
+        .filter(|w| w.pending > 0)
+        .map(|w| {
+            json!({
+                "unit": w.unit,
+                "wave": w.name,
+                "pending": w.pending,
+                "arms": w.arms,
+            })
+        })
+        .collect())
+}
+
+/// Full structured snapshot of one workstream (used by `status --section all` and tests).
+pub fn status_snapshot(conn: &Connection, ws_name: &str) -> Result<Value> {
+    let ws = ws_get(conn, ws_name)?;
+    let units = unit_list(conn, ws_name, None)?;
+    let edges = edge_views(conn, ws.id)?;
+    let blockers = blockers_by_unit(&edges);
     let runs = run_list(conn, ws_name, &RunFilter::default())?;
-    let local_by_id: HashMap<i64, &str> =
-        units.iter().map(|u| (u.id, u.local_id.as_str())).collect();
 
     let mut latest_landings: Vec<Landing> = Vec::new();
     for u in &units {
@@ -732,60 +827,13 @@ pub fn status_snapshot(conn: &Connection, ws_name: &str) -> Result<Value> {
         })
         .collect();
 
-    let human_needed = {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {EVENT_COLS} FROM events e WHERE workstream_id = ?1 AND kind = 'human_needed'
-               AND NOT EXISTS (SELECT 1 FROM events r WHERE r.kind = 'human_resolved' AND r.ref_seq = e.seq)
-             ORDER BY seq"
-        ))?;
-        qall(&mut stmt, [ws.id], event_row)?
-    };
-
-    // Open waves: arms (work|explore) still in flight or awaiting disposition.
-    let mut waves: Vec<(WaveKey, Vec<&Run>)> = Vec::new();
-    for r in &runs {
-        if !matches!(r.kind, RunKind::Work | RunKind::Explore) {
-            continue;
-        }
-        let Some(w) = &r.wave else { continue };
-        let key = (r.unit_id, w.clone());
-        match waves.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, arms)) => arms.push(r),
-            None => waves.push((key, vec![r])),
-        }
-    }
-    let open_waves: Vec<Value> = waves
-        .into_iter()
-        .filter_map(|((uid, wave), arms)| {
-            let pending = arms
-                .iter()
-                .filter(|a| {
-                    a.status.is_blocking()
-                        || (a.status == RunStatus::Done && a.disposition.is_none())
-                })
-                .count();
-            if pending == 0 {
-                return None;
-            }
-            Some(json!({
-                "unit": uid.and_then(|i| local_by_id.get(&i).copied()),
-                "wave": wave,
-                "pending": pending,
-                "arms": arms.iter().map(|a| json!({
-                    "run_id": a.id, "kind": a.kind, "status": a.status,
-                    "disposition": a.disposition, "head_sha": a.head_sha,
-                })).collect::<Vec<_>>(),
-            }))
-        })
-        .collect();
-
     Ok(json!({
         "workstream": ws,
         "units": units_json,
         "edges": edges,
         "runs": runs,
         "latest_landings": latest_landings,
-        "human_needed": human_needed,
-        "open_waves": open_waves,
+        "human_needed": status_human_needed(conn, ws_name)?,
+        "open_waves": status_open_waves(conn, ws_name)?,
     }))
 }

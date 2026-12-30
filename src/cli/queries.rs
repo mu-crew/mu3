@@ -12,10 +12,11 @@ pub(crate) fn next_cmd(ctx: &Ctx, a: &NextArgs) -> Result<Out> {
 
 pub(crate) fn status_cmd(ctx: &Ctx, a: &StatusArgs) -> Result<Out> {
     // Wrap all status reads in one DEFERRED read transaction so WAL snapshots stay consistent
-    // between `next_queue`, `status_overview`, and `status_snapshot`.
+    // between `next_queue` and the section queries.
     let tx = ctx.conn.unchecked_transaction()?;
     let items = ops::next_queue(&tx, Some(&a.ws))?;
-    let (overview, counts) = ops::status_overview(&tx, &a.ws, items.len())?;
+    let mut out = ops::status_header(&tx, &a.ws, items.len())?;
+    let counts = out["counts"].clone();
 
     let add_drilldown_hints =
         |next: &mut Vec<NextHint>, included: &std::collections::HashSet<StatusSection>| {
@@ -67,7 +68,8 @@ pub(crate) fn status_cmd(ctx: &Ctx, a: &StatusArgs) -> Result<Out> {
         let included =
             std::collections::HashSet::from([StatusSection::Summary, StatusSection::Units]);
         add_drilldown_hints(&mut next, &included);
-        return ok(overview, next);
+        out.insert("units".into(), json!(ops::status_units(&tx, &a.ws)?));
+        return ok(Value::Object(out), next);
     }
 
     let requested: std::collections::HashSet<StatusSection> = a.section.iter().copied().collect();
@@ -81,10 +83,7 @@ pub(crate) fn status_cmd(ctx: &Ctx, a: &StatusArgs) -> Result<Out> {
         return ok(snap, next);
     }
 
-    let snap = ops::status_snapshot(&tx, &a.ws)?;
-    let mut out = Map::new();
-    out.insert("workstream".into(), overview["workstream"].clone());
-    out.insert("counts".into(), counts.clone());
+    // Load only what the requested sections print: run `summary`/`evidence` can be 16 KiB each.
     out.insert(
         "requested_sections".into(),
         json!(a
@@ -93,24 +92,30 @@ pub(crate) fn status_cmd(ctx: &Ctx, a: &StatusArgs) -> Result<Out> {
             .map(StatusSection::as_str)
             .collect::<Vec<_>>()),
     );
-    if requested.contains(&StatusSection::Summary) {
-        out.insert("sections".into(), overview["sections"].clone());
+    if !requested.contains(&StatusSection::Summary) {
+        out.remove("sections");
     }
-    if requested.contains(&StatusSection::Units) {
-        out.insert("units".into(), overview["units"].clone());
+    if requested.contains(&StatusSection::Units) || requested.contains(&StatusSection::Dag) {
+        out.insert("units".into(), json!(ops::status_units(&tx, &a.ws)?));
     }
     if requested.contains(&StatusSection::Dag) {
-        out.insert("units".into(), overview["units"].clone());
-        out.insert("edges".into(), snap["edges"].clone());
+        out.insert("edges".into(), json!(ops::edge_list(&tx, &a.ws)?));
     }
     if requested.contains(&StatusSection::Runs) {
-        out.insert("runs".into(), snap["runs"].clone());
+        let runs = ops::run_list(&tx, &a.ws, &RunFilter::default())?;
+        out.insert("runs".into(), json!(runs));
     }
     if requested.contains(&StatusSection::Waves) {
-        out.insert("open_waves".into(), snap["open_waves"].clone());
+        out.insert(
+            "open_waves".into(),
+            json!(ops::status_open_waves(&tx, &a.ws)?),
+        );
     }
     if requested.contains(&StatusSection::Human) {
-        out.insert("human_needed".into(), snap["human_needed"].clone());
+        out.insert(
+            "human_needed".into(),
+            json!(ops::status_human_needed(&tx, &a.ws)?),
+        );
     }
     if requested.contains(&StatusSection::Next) {
         out.insert("next_items".into(), json!(items));

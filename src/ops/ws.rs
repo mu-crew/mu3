@@ -101,7 +101,7 @@ pub(super) fn ws_db_checks(conn: &Connection, ws: &Workstream) -> Result<DbCheck
     let mut out = Vec::new();
     let mut targets = Vec::new();
 
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT local_id, status FROM units
          WHERE workstream_id = ?1 AND status NOT IN ('done','rejected','wontfix') ORDER BY id",
     )?;
@@ -116,7 +116,7 @@ pub(super) fn ws_db_checks(conn: &Connection, ws: &Workstream) -> Result<DbCheck
         ));
     }
 
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT {UNIT_COLS} FROM units WHERE workstream_id = ?1 AND status = 'done' AND deliverable = 'code' ORDER BY id"
     ))?;
     let done_code = qall(&mut stmt, [ws.id], unit_row)?;
@@ -136,7 +136,7 @@ pub(super) fn ws_db_checks(conn: &Connection, ws: &Workstream) -> Result<DbCheck
 
     // Every in-flight run blocks close, whether or not it is attached to a unit (a unit that
     // was rejected/wontfix'd with a live run would otherwise escape the guard).
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, status, unit_id FROM runs WHERE workstream_id = ?1
          AND status IN ('reserved','running','unknown') ORDER BY created_at, id",
     )?;
@@ -168,7 +168,7 @@ pub(super) fn ws_db_checks(conn: &Connection, ws: &Workstream) -> Result<DbCheck
             json!({ "runs": attached.into_iter().map(|(v, _)| v).collect::<Vec<_>>() }),
         ));
     }
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, kind, wave FROM runs WHERE workstream_id = ?1 AND unit_id IS NULL
          AND status = 'done' AND disposition IS NULL
          AND (kind = 'explore' OR (kind = 'work' AND wave IS NOT NULL)) ORDER BY created_at, id",

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `mu3 next`, `mu3 status` and the Close Guard no longer scan whole tables for every unit.
+  Existing databases get three lookup indexes on the next open; `user_version` is unchanged, so
+  older `mu3` binaries keep working on the same database.
+- `mu3 status --section ...` loads only the data the requested sections print. Output is unchanged.
+
+### Fixed
+
+- Read commands no longer wait for, or fail behind, another process holding the write lock. The
+  startup effect sweep now writes only when a pending effect has expired.
+
 ## 0.2.5
 
 ### Added

@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::{types::ValueRef, Connection, OpenFlags};
+use rusqlite::{
+    types::ValueRef, Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior,
+};
 use serde_json::{json, Map, Value};
 
 use crate::error::{Mu3Error, Result};
@@ -219,6 +221,33 @@ CREATE INDEX IF NOT EXISTS idx_events_ws_seq ON events(workstream_id, seq);
 CREATE INDEX IF NOT EXISTS idx_effects_plugin_status ON effects(plugin_name, status, deadline_at);
 "#;
 
+/// Lookup indexes added after schema v1 shipped, as `(name, DDL)`.
+///
+/// They only affect speed, so they are created on open by [`ensure_indexes`] and do NOT bump
+/// `user_version`: older binaries refuse a newer version but work fine with extra indexes.
+const LOOKUP_INDEXES: &[(&str, &str)] = &[
+    (
+        "idx_runs_unit_lookup",
+        "CREATE INDEX IF NOT EXISTS idx_runs_unit_lookup
+           ON runs(unit_id, status, kind, disposition, wave)",
+    ),
+    (
+        "idx_edges_blocked_blocker",
+        "CREATE INDEX IF NOT EXISTS idx_edges_blocked_blocker ON edges(blocked_id, blocker_id)",
+    ),
+    (
+        "idx_effects_pending_exp",
+        "CREATE INDEX IF NOT EXISTS idx_effects_pending_exp
+           ON effects(deadline_at) WHERE status = 'pending'",
+    ),
+];
+
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+/// Creating a missing index is optional work, so it gives up quickly behind another writer.
+const INDEX_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
+/// `next` / `status` / Close Guard cycle through more distinct statements than rusqlite's default 16.
+const STATEMENT_CACHE_CAPACITY: usize = 64;
+
 pub fn default_db_path() -> PathBuf {
     if let Ok(p) = std::env::var("MU3_DB") {
         return PathBuf::from(p);
@@ -239,7 +268,8 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         fs::create_dir_all(parent)?;
     }
     let conn = Connection::open(path)?;
-    conn.busy_timeout(Duration::from_millis(5000))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
     let current_ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if current_ver == 0 {
@@ -255,7 +285,53 @@ pub fn open_db(path: &Path) -> Result<Connection> {
             next: vec![],
         });
     }
+    ensure_indexes(&conn)?;
     Ok(conn)
+}
+
+/// Creates any missing [`LOOKUP_INDEXES`]. Takes the write lock only when one is missing, so
+/// opening an up-to-date database never writes.
+///
+/// If another connection holds the write lock (or the database is read-only), the indexes are
+/// skipped: queries stay correct without them and the next open tries again.
+fn ensure_indexes(conn: &Connection) -> Result<()> {
+    let missing = {
+        let mut stmt = conn.prepare(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+        )?;
+        let mut missing = Vec::new();
+        for (name, ddl) in LOOKUP_INDEXES {
+            if stmt.query_row([name], |r| r.get::<_, bool>(0))? {
+                missing.push(*ddl);
+            }
+        }
+        missing
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+    conn.busy_timeout(INDEX_BUSY_TIMEOUT)?;
+    let created = create_indexes(conn, &missing);
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    match created {
+        Err(e)
+            if matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::ReadOnly)
+            ) =>
+        {
+            Ok(())
+        }
+        other => Ok(other?),
+    }
+}
+
+fn create_indexes(conn: &Connection, ddl: &[&str]) -> rusqlite::Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    for sql in ddl {
+        tx.execute_batch(sql)?;
+    }
+    tx.commit()
 }
 
 #[derive(Debug)]

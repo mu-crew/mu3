@@ -94,13 +94,14 @@ pub fn landing_latest(
     run_id: Option<&str>,
 ) -> Result<Option<Landing>> {
     Ok(conn
-        .query_row(
-            &format!(
-                "SELECT {LANDING_COLS} FROM landings WHERE unit_id = ?1 AND (?2 IS NULL OR run_id = ?2)
-                 ORDER BY id DESC LIMIT 1"
-            ),
-            params![unit_id, run_id],
-            landing_row,
-        )
+        // The unit's own `workstream_id` is redundant (composite FK) but lets this use
+        // `idx_landings_unit` instead of walking the whole table.
+        .prepare_cached(&format!(
+            "SELECT {LANDING_COLS} FROM landings
+             WHERE workstream_id = (SELECT workstream_id FROM units WHERE id = ?1)
+               AND unit_id = ?1 AND (?2 IS NULL OR run_id = ?2)
+             ORDER BY id DESC LIMIT 1"
+        ))?
+        .query_row(params![unit_id, run_id], landing_row)
         .optional()?)
 }
