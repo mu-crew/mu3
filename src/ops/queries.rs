@@ -620,18 +620,34 @@ pub fn status_header(
         "SELECT COUNT(*) FROM runs WHERE workstream_id = ?1
            AND status IN ('reserved','running','unknown')",
     )?;
-    // `+wave` keeps SQLite off the dense `(workstream_id, wave)` index, so that each half uses its
-    // sparse partial index.
-    let open_waves = count(
-        "SELECT COUNT(*) FROM (
-           SELECT unit_id, wave FROM runs
-           WHERE workstream_id = ?1 AND +wave IS NOT NULL AND kind IN ('work','explore')
-             AND status IN ('reserved','running','unknown')
-           UNION
-           SELECT unit_id, wave FROM runs
-           WHERE workstream_id = ?1 AND +wave IS NOT NULL AND status = 'done' AND disposition IS NULL
-             AND (kind = 'explore' OR (kind = 'work' AND wave IS NOT NULL)))",
-    )?;
+    // `+wave` keeps SQLite off the dense `(workstream_id, wave)` index so each half uses its
+    // sparse partial index. On a read-only/busy legacy DB where those indexes aren't present yet,
+    // keep the original `wave IS NOT NULL` query so SQLite still uses `idx_runs_ws_wave`.
+    let has_index = |name: &str| -> Result<bool> {
+        let mut s = conn.prepare(&format!("PRAGMA index_info('{name}')"))?;
+        Ok(s.exists([])?)
+    };
+    let open_waves = if has_index("idx_runs_ws_in_flight")? && has_index("idx_runs_ws_undisposed")?
+    {
+        count(
+            "SELECT COUNT(*) FROM (
+               SELECT unit_id, wave FROM runs
+               WHERE workstream_id = ?1 AND +wave IS NOT NULL AND kind IN ('work','explore')
+                 AND status IN ('reserved','running','unknown')
+               UNION
+               SELECT unit_id, wave FROM runs
+               WHERE workstream_id = ?1 AND +wave IS NOT NULL AND status = 'done' AND disposition IS NULL
+                 AND (kind = 'explore' OR (kind = 'work' AND wave IS NOT NULL)))",
+        )?
+    } else {
+        count(
+            "SELECT COUNT(*) FROM (
+               SELECT DISTINCT unit_id, wave FROM runs
+               WHERE workstream_id = ?1 AND wave IS NOT NULL AND kind IN ('work','explore')
+                 AND (status IN ('reserved','running','unknown')
+                      OR (status = 'done' AND disposition IS NULL)))",
+        )?
+    };
     let human = count(
         "SELECT COUNT(*) FROM events e WHERE workstream_id = ?1 AND kind = 'human_needed'
            AND NOT EXISTS (SELECT 1 FROM events r WHERE r.kind = 'human_resolved' AND r.ref_seq = e.seq)",
