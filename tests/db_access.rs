@@ -8,7 +8,7 @@ use std::process::Command;
 use mu3::db::{open_db, SCHEMA_VERSION};
 use mu3::model::*;
 use mu3::ops::*;
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 use serde_json::{json, Map, Value};
 use tempfile::{tempdir, TempDir};
 
@@ -298,6 +298,40 @@ fn legacy_database_still_opens_behind_a_writer_and_upgrades_later() {
     assert_eq!(lookup_indexes(&open_db(&path).unwrap()), INDEXES);
 }
 
+#[test]
+fn legacy_database_still_opens_when_full_and_upgrades_later() {
+    // `max_page_count` is not stored in the file, but shared-cache connections share it, so it
+    // also limits the connection `open_db` makes.
+    let path = Path::new("file:mu3_full?mode=memory&cache=shared");
+    // An in-memory database lives only as long as some connection to it.
+    let _keep_alive = Connection::open(path).unwrap();
+    let c = legacy_db(path);
+    ws_init(&c, "w", None, "main", "refs/heads/main", None).unwrap();
+    // Drop the pages freed with the indexes, then forbid growth.
+    c.execute_batch("VACUUM").unwrap();
+    let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+    let limit = |n: i64| {
+        c.query_row(&format!("PRAGMA max_page_count = {n}"), [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(limit(pages), pages);
+    let err = c
+        .execute_batch("CREATE INDEX probe ON runs(unit_id)")
+        .unwrap_err();
+    assert_eq!(err.sqlite_error_code(), Some(ErrorCode::DiskFull));
+
+    let full = open_db(path).unwrap();
+    assert!(lookup_indexes(&full).is_empty());
+    assert!(full.is_autocommit(), "no transaction may be left open");
+    assert_eq!(ws_get(&full, "w").unwrap().name, "w");
+    drop(full);
+
+    limit(pages + 100);
+    assert_eq!(lookup_indexes(&open_db(path).unwrap()), INDEXES);
+}
+
 // ---------------------------------------------------------------------------
 // Reads never wait for a writer
 // ---------------------------------------------------------------------------
@@ -352,6 +386,31 @@ fn pick(src: &Value, keys: &[&str]) -> Map<String, Value> {
     keys.iter()
         .map(|k| (k.to_string(), src[*k].clone()))
         .collect()
+}
+
+#[test]
+fn status_overview_is_the_default_status_output() {
+    let (_dir, path) = temp_db();
+    let c = open_db(&path).unwrap();
+    populate(&c);
+    let next_items = next_queue(&c, Some("w")).unwrap().len();
+    let (overview, counts) = status_overview(&c, "w", next_items).unwrap();
+    assert_eq!(overview, mu3(&path, &["status", "--ws", "w"])["data"]);
+    assert_eq!(counts, overview["counts"]);
+}
+
+#[test]
+fn status_snapshot_reads_runs_once_and_derives_open_waves() {
+    let (_dir, path) = temp_db();
+    let mut c = open_db(&path).unwrap();
+    populate(&c);
+    let queried = status_open_waves(&c, "w").unwrap();
+    let plans = plans(&mut c, |c| {
+        let snap = status_snapshot(c, "w").unwrap();
+        assert_eq!(snap["open_waves"], json!(queried));
+    });
+    let run_reads = plans.iter().filter(|(sql, _)| sql.contains("FROM runs"));
+    assert_eq!(run_reads.count(), 1, "{plans:#?}");
 }
 
 #[test]

@@ -292,8 +292,8 @@ pub fn open_db(path: &Path) -> Result<Connection> {
 /// Creates any missing [`LOOKUP_INDEXES`]. Takes the write lock only when one is missing, so
 /// opening an up-to-date database never writes.
 ///
-/// If another connection holds the write lock (or the database is read-only), the indexes are
-/// skipped: queries stay correct without them and the next open tries again.
+/// If another connection holds the write lock, the database is read-only or the disk is full, the
+/// indexes are skipped: queries stay correct without them and the next open tries again.
 fn ensure_indexes(conn: &Connection) -> Result<()> {
     let missing = {
         let mut stmt = conn.prepare(
@@ -317,7 +317,12 @@ fn ensure_indexes(conn: &Connection) -> Result<()> {
         Err(e)
             if matches!(
                 e.sqlite_error_code(),
-                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::ReadOnly)
+                Some(
+                    ErrorCode::DatabaseBusy
+                        | ErrorCode::DatabaseLocked
+                        | ErrorCode::ReadOnly
+                        | ErrorCode::DiskFull
+                )
             ) =>
         {
             Ok(())

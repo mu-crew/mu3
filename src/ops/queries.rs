@@ -539,6 +539,19 @@ pub fn ws_stats(conn: &Connection, ws_name: &str) -> Result<Value> {
     }))
 }
 
+/// Compact overview (default `mu3 status`) and its `counts`: [`status_header`] plus
+/// [`status_units`]. Call it inside a read transaction if other connections may be writing.
+pub fn status_overview(
+    conn: &Connection,
+    ws_name: &str,
+    next_items_count: usize,
+) -> Result<(Value, Value)> {
+    let mut overview = status_header(conn, ws_name, next_items_count)?;
+    let counts = overview["counts"].clone();
+    overview.insert("units".into(), json!(status_units(conn, ws_name)?));
+    Ok((Value::Object(overview), counts))
+}
+
 /// `workstream`, `counts` and `sections` of `mu3 status`, computed with aggregate queries only.
 pub fn status_header(
     conn: &Connection,
@@ -724,15 +737,20 @@ pub fn status_human_needed(conn: &Connection, ws_name: &str) -> Result<Vec<Event
     qall(&mut stmt, [ws.id], event_row)
 }
 
+/// The run columns shown on an open wave's arms, plus the wave they belong to.
+struct WaveArm {
+    unit_id: Option<i64>,
+    unit: Option<String>,
+    wave: String,
+    run_id: String,
+    kind: RunKind,
+    status: RunStatus,
+    disposition: Option<Disposition>,
+    head_sha: Option<String>,
+}
+
 /// Waves with arms (work|explore) still in flight or awaiting disposition, with all their arms.
 pub fn status_open_waves(conn: &Connection, ws_name: &str) -> Result<Vec<Value>> {
-    struct Wave {
-        unit_id: Option<i64>,
-        unit: Option<String>,
-        name: String,
-        pending: usize,
-        arms: Vec<Value>,
-    }
     let ws = ws_get(conn, ws_name)?;
     let mut stmt = conn.prepare(
         "SELECT r.unit_id, u.local_id, r.wave, r.id, r.kind, r.status, r.disposition, r.head_sha
@@ -740,50 +758,56 @@ pub fn status_open_waves(conn: &Connection, ws_name: &str) -> Result<Vec<Value>>
          WHERE r.workstream_id = ?1 AND r.wave IS NOT NULL AND r.kind IN ('work','explore')
          ORDER BY r.created_at, r.rowid",
     )?;
-    let mut rows = stmt.query([ws.id])?;
-    let mut waves: Vec<Wave> = Vec::new();
-    while let Some(r) = rows.next()? {
-        let unit_id: Option<i64> = r.get(0)?;
-        let name: String = r.get(2)?;
-        let kind = en(&r.get::<_, String>(4)?, RunKind::parse)?;
-        let status = en(&r.get::<_, String>(5)?, RunStatus::parse)?;
-        let disposition = opt_en(r.get(6)?, Disposition::parse)?;
-        let i = match waves
-            .iter()
-            .position(|w| w.unit_id == unit_id && w.name == name)
+    let arms = qall(&mut stmt, [ws.id], |r| {
+        Ok(WaveArm {
+            unit_id: r.get(0)?,
+            unit: r.get(1)?,
+            wave: r.get(2)?,
+            run_id: r.get(3)?,
+            kind: en(&r.get::<_, String>(4)?, RunKind::parse)?,
+            status: en(&r.get::<_, String>(5)?, RunStatus::parse)?,
+            disposition: opt_en(r.get(6)?, Disposition::parse)?,
+            head_sha: r.get(7)?,
+        })
+    })?;
+    Ok(group_open_waves(arms))
+}
+
+/// Groups arms by unit and wave (first-seen order), keeping waves with a pending arm.
+fn group_open_waves(arms: impl IntoIterator<Item = WaveArm>) -> Vec<Value> {
+    let mut waves: Vec<Vec<WaveArm>> = Vec::new();
+    for arm in arms {
+        match waves
+            .iter_mut()
+            .find(|w| w[0].unit_id == arm.unit_id && w[0].wave == arm.wave)
         {
-            Some(i) => i,
-            None => {
-                waves.push(Wave {
-                    unit_id,
-                    unit: r.get(1)?,
-                    name,
-                    pending: 0,
-                    arms: Vec::new(),
-                });
-                waves.len() - 1
-            }
-        };
-        if status.is_blocking() || (status == RunStatus::Done && disposition.is_none()) {
-            waves[i].pending += 1;
+            Some(wave) => wave.push(arm),
+            None => waves.push(vec![arm]),
         }
-        waves[i].arms.push(json!({
-            "run_id": r.get::<_, String>(3)?, "kind": kind, "status": status,
-            "disposition": disposition, "head_sha": r.get::<_, Option<String>>(7)?,
-        }));
     }
-    Ok(waves
-        .into_iter()
-        .filter(|w| w.pending > 0)
-        .map(|w| {
-            json!({
-                "unit": w.unit,
-                "wave": w.name,
-                "pending": w.pending,
-                "arms": w.arms,
+    waves
+        .iter()
+        .filter_map(|arms| {
+            let pending = arms
+                .iter()
+                .filter(|a| {
+                    a.status.is_blocking()
+                        || (a.status == RunStatus::Done && a.disposition.is_none())
+                })
+                .count();
+            (pending > 0).then(|| {
+                json!({
+                    "unit": arms[0].unit,
+                    "wave": arms[0].wave,
+                    "pending": pending,
+                    "arms": arms.iter().map(|a| json!({
+                        "run_id": a.run_id, "kind": a.kind, "status": a.status,
+                        "disposition": a.disposition, "head_sha": a.head_sha,
+                    })).collect::<Vec<_>>(),
+                })
             })
         })
-        .collect())
+        .collect()
 }
 
 /// Full structured snapshot of one workstream (used by `status --section all` and tests).
@@ -793,6 +817,25 @@ pub fn status_snapshot(conn: &Connection, ws_name: &str) -> Result<Value> {
     let edges = edge_views(conn, ws.id)?;
     let blockers = blockers_by_unit(&edges);
     let runs = run_list(conn, ws_name, &RunFilter::default())?;
+    // Derived from `runs`, not queried again, so the two always agree.
+    let local_by_id: HashMap<i64, &str> =
+        units.iter().map(|u| (u.id, u.local_id.as_str())).collect();
+    let open_waves = group_open_waves(runs.iter().filter_map(|r| {
+        let wave = r.wave.clone()?;
+        matches!(r.kind, RunKind::Work | RunKind::Explore).then(|| WaveArm {
+            unit_id: r.unit_id,
+            unit: r
+                .unit_id
+                .and_then(|id| local_by_id.get(&id))
+                .map(|s| s.to_string()),
+            wave,
+            run_id: r.id.clone(),
+            kind: r.kind,
+            status: r.status,
+            disposition: r.disposition,
+            head_sha: r.head_sha.clone(),
+        })
+    }));
 
     let mut latest_landings: Vec<Landing> = Vec::new();
     for u in &units {
@@ -834,6 +877,6 @@ pub fn status_snapshot(conn: &Connection, ws_name: &str) -> Result<Value> {
         "runs": runs,
         "latest_landings": latest_landings,
         "human_needed": status_human_needed(conn, ws_name)?,
-        "open_waves": status_open_waves(conn, ws_name)?,
+        "open_waves": open_waves,
     }))
 }
