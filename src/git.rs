@@ -10,6 +10,7 @@
 //!
 //! Only read-only plumbing/porcelain is used; nothing here writes to the repository.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -554,6 +555,45 @@ pub fn observe_worktree(path: &Path) -> Result<WorktreeObservation> {
 // 4-rung landing ladder
 // ---------------------------------------------------------------------------
 
+/// Opportunistically prove direct landings against one target snapshot.
+/// Callers must run the full landing evaluation for every range absent from the result.
+pub fn directly_landed_ranges<'a>(
+    repo: &Path,
+    target_ref: &str,
+    ranges: &[(&'a str, &'a str)],
+) -> Option<HashSet<(&'a str, &'a str)>> {
+    if ranges.len() < 2 {
+        return None;
+    }
+    validate_target_ref(target_ref).ok()?;
+    ensure_complete_repo(repo).ok()?;
+    let target = resolve_ref(repo, target_ref).ok()??;
+    if !is_valid_sha(&target) {
+        return None;
+    }
+    // Only positive matches count. Bound the work on deep history, and let the
+    // regular evaluator handle older commits and branches outside this walk.
+    let out = run_git_ok(repo, &["rev-list", "--max-count=4096", &target, "--"]).ok()?;
+    let reachable: HashSet<&str> = std::str::from_utf8(&out.stdout).ok()?.lines().collect();
+    let mut direct = HashSet::new();
+    for &(base, source) in ranges {
+        // A match for both full object IDs establishes existence and ancestry.
+        // Retain the exact diff check: reachability alone could prove a no-op.
+        if reachable.contains(base)
+            && reachable.contains(source)
+            && !direct.contains(&(base, source))
+            && matches!(has_non_empty_diff(repo, base, source), Ok(true))
+        {
+            direct.insert((base, source));
+        }
+    }
+    // If the ref moved during the batch, let the regular evaluator read it again.
+    if !direct.is_empty() && resolve_ref(repo, target_ref).ok()?.as_deref() != Some(&target) {
+        return None;
+    }
+    Some(direct)
+}
+
 fn check(rung: LandingRung, remote_uncollected: bool, detail: impl Into<String>) -> LandingCheck {
     LandingCheck {
         rung,
@@ -576,7 +616,16 @@ pub fn evaluate_landing(
 ) -> Result<LandingCheck> {
     validate_target_ref(target_ref)?;
     ensure_complete_repo(repo)?;
+    evaluate_landing_in_complete_repo(repo, target_ref, base_sha, source_sha, attestation)
+}
 
+fn evaluate_landing_in_complete_repo(
+    repo: &Path,
+    target_ref: &str,
+    base_sha: &str,
+    source_sha: &str,
+    attestation: Option<(&str, &str)>,
+) -> Result<LandingCheck> {
     if !commit_exists(repo, source_sha)? {
         return Ok(check(
             LandingRung::Unverified,
@@ -602,6 +651,78 @@ pub fn evaluate_landing(
         ));
     }
 
+    evaluate_present_landing(
+        repo,
+        target_ref,
+        target_ref,
+        base_sha,
+        source_sha,
+        attestation,
+    )
+}
+
+/// Evaluate against a target snapshot suitable for command-local reuse. If the
+/// batched resolution is inconclusive, use the ordinary verifier for its exact
+/// result and error precedence.
+pub fn evaluate_landing_for_close(
+    repo: &Path,
+    target_ref: &str,
+    base_sha: &str,
+    source_sha: &str,
+    attestation: Option<(&str, &str)>,
+) -> Result<(LandingCheck, Option<String>)> {
+    validate_target_ref(target_ref)?;
+    ensure_complete_repo(repo)?;
+    if let Some(target) = resolve_landing_commits(repo, target_ref, base_sha, source_sha) {
+        if let Ok(check) =
+            evaluate_present_landing(repo, target_ref, &target, base_sha, source_sha, attestation)
+        {
+            return Ok((check, Some(target)));
+        }
+    }
+    Ok((
+        evaluate_landing_in_complete_repo(repo, target_ref, base_sha, source_sha, attestation)?,
+        None,
+    ))
+}
+
+fn resolve_landing_commits(
+    repo: &Path,
+    target_ref: &str,
+    base_sha: &str,
+    source_sha: &str,
+) -> Option<String> {
+    if !is_valid_sha(base_sha) || !is_valid_sha(source_sha) {
+        return None;
+    }
+    let args = [
+        "rev-parse",
+        "--revs-only",
+        &format!("{source_sha}^{{commit}}"),
+        &format!("{target_ref}^{{commit}}"),
+        &format!("{base_sha}^{{commit}}"),
+    ];
+    let out = run_git_ok(repo, &args).ok()?;
+    let output = out.stdout_str();
+    let mut lines = output.lines();
+    match (lines.next(), lines.next(), lines.next(), lines.next()) {
+        (Some(source), Some(target), Some(base), None)
+            if source == source_sha && base == base_sha && is_valid_sha(target) =>
+        {
+            Some(target.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn evaluate_present_landing(
+    repo: &Path,
+    target_ref: &str,
+    target_commit: &str,
+    base_sha: &str,
+    source_sha: &str,
+    attestation: Option<(&str, &str)>,
+) -> Result<LandingCheck> {
     if !has_non_empty_diff(repo, base_sha, source_sha)? {
         return Ok(check(
             LandingRung::Unverified,
@@ -611,7 +732,7 @@ pub fn evaluate_landing(
     }
 
     // Rung 1: landed — source is reachable from the target.
-    if is_ancestor(repo, source_sha, target_ref)? {
+    if is_ancestor(repo, source_sha, target_commit)? {
         return Ok(check(
             LandingRung::Landed,
             false,
@@ -622,7 +743,15 @@ pub fn evaluate_landing(
     // Rung 2: attested — a recorded landed commit with an identical patch-id.
     let mut attest_note = String::new();
     if let Some((landed_base, landed)) = attestation {
-        match verify_attestation(repo, target_ref, base_sha, source_sha, landed_base, landed)? {
+        match verify_attestation(
+            repo,
+            target_ref,
+            target_commit,
+            base_sha,
+            source_sha,
+            landed_base,
+            landed,
+        )? {
             Ok(()) => {
                 return Ok(check(
                     LandingRung::Attested,
@@ -637,7 +766,7 @@ pub fn evaluate_landing(
     }
 
     // Rung 3: patch — `git cherry` equivalence (hint, not proof).
-    let cherry_args = ["cherry", target_ref, source_sha, base_sha];
+    let cherry_args = ["cherry", target_commit, source_sha, base_sha];
     let cherry = run_git_ok(repo, &cherry_args)?;
     let text = String::from_utf8_lossy(&cherry.stdout);
     let equivalent = text.lines().filter(|l| l.starts_with("- ")).count();
@@ -663,6 +792,7 @@ pub fn evaluate_landing(
 fn verify_attestation(
     repo: &Path,
     target_ref: &str,
+    target_commit: &str,
     base_sha: &str,
     source_sha: &str,
     landed_base: &str,
@@ -674,7 +804,7 @@ fn verify_attestation(
     if !commit_exists(repo, landed)? || !commit_exists(repo, landed_base)? {
         return Ok(Err("landed commits are not present locally".into()));
     }
-    if !is_ancestor(repo, landed, target_ref)? {
+    if !is_ancestor(repo, landed, target_commit)? {
         return Ok(Err(format!(
             "landed_sha is not an ancestor of {target_ref}"
         )));

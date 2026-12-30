@@ -196,12 +196,12 @@ pub(super) fn ws_db_checks(conn: &Connection, ws: &Workstream) -> Result<DbCheck
 /// Database-derived violations plus the `(unit, run)` landing targets to re-check live.
 pub(super) type DbChecks = (Vec<Violation>, Vec<(Unit, Run)>);
 
-type TargetKey = (i64, String, Option<String>);
+type TargetKey = (i64, String, Option<String>, Option<String>);
 
 pub(super) fn target_keys(targets: &[(Unit, Run)]) -> Vec<TargetKey> {
     targets
         .iter()
-        .map(|(u, r)| (u.id, r.id.clone(), r.head_sha.clone()))
+        .map(|(u, r)| (u.id, r.id.clone(), r.base_sha.clone(), r.head_sha.clone()))
         .collect()
 }
 
@@ -246,7 +246,20 @@ pub fn ws_close<F>(
     conn: &Connection,
     name: &str,
     opts: GuardOpts<'_>,
-    mut live_landing_solid: F,
+    live_landing_solid: F,
+) -> Result<WsCloseOutcome>
+where
+    F: FnMut(&Unit, &Run) -> Result<bool>,
+{
+    ws_close_with_landing_checks(conn, name, opts, |_| live_landing_solid)
+}
+
+/// Like `ws_close`, with access to all landing targets before per-run checks.
+pub fn ws_close_with_landing_checks<F>(
+    conn: &Connection,
+    name: &str,
+    opts: GuardOpts<'_>,
+    prepare_landing_checks: impl FnOnce(&[(Unit, Run)]) -> F,
 ) -> Result<WsCloseOutcome>
 where
     F: FnMut(&Unit, &Run) -> Result<bool>,
@@ -265,7 +278,10 @@ where
     // External checks happen outside BEGIN IMMEDIATE.
     let (mut violations, targets) = ws_db_checks(conn, &ws)?;
     let keys = target_keys(&targets);
-    violations.extend(run_landing_checks(&targets, &mut live_landing_solid));
+    violations.extend(run_landing_checks(
+        &targets,
+        &mut prepare_landing_checks(&targets),
+    ));
 
     if opts.dry_run {
         return Ok(WsCloseOutcome {

@@ -5,6 +5,7 @@
 //! non-blocking `warnings`) with repair hints — so agents can always parse `data.issues`.
 //! Only an inability to run a check at all (e.g. the database cannot be queried) is an `Err`.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::{params, Connection};
@@ -582,9 +583,10 @@ fn check_workstream_repos(conn: &Connection, rep: &mut Report) -> Result<()> {
     let mut checked = 0usize;
     let mut ok_count = 0usize;
     let mut issues_found = 0usize;
-    for (ws_name, repo_str) in rows {
+    let mut repo_checks = HashMap::new();
+    for (ws_name, repo_str) in &rows {
         checked += 1;
-        let p = Path::new(&repo_str);
+        let p = Path::new(repo_str);
         if !p.is_dir() {
             issues_found += 1;
             rep.issue(
@@ -595,18 +597,18 @@ fn check_workstream_repos(conn: &Connection, rep: &mut Report) -> Result<()> {
             );
             continue;
         }
-        if !git::is_git_repo(p) {
-            rep.warning(
+        let result = repo_checks
+            .entry(repo_str)
+            .or_insert_with(|| git::is_git_repo(p).then(|| git::ensure_complete_repo(p)));
+        match result {
+            None => rep.warning(
                 "repos",
                 "REPO_NOT_GIT",
                 format!("workstream '{ws_name}' repo {repo_str} is not a git repository"),
                 json!({ "workstream": ws_name, "repo": repo_str }),
-            );
-            continue;
-        }
-        match git::ensure_complete_repo(p) {
-            Ok(()) => ok_count += 1,
-            Err(Mu3Error::GuardRefused { code, message, .. }) => {
+            ),
+            Some(Ok(())) => ok_count += 1,
+            Some(Err(Mu3Error::GuardRefused { code, message, .. })) => {
                 issues_found += 1;
                 rep.issue(
                     "repos",
@@ -615,7 +617,7 @@ fn check_workstream_repos(conn: &Connection, rep: &mut Report) -> Result<()> {
                     json!({ "workstream": ws_name, "repo": repo_str }),
                 );
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 rep.warning(
                     "repos",
                     "REPO_CHECK_ERROR",

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 
 // ===========================================================================
@@ -27,7 +29,28 @@ pub(crate) fn land_ctx(conn: &Connection, ws_name: &str, local_id: &str) -> Resu
 pub(crate) fn land_check(ctx: &Ctx, a: &LandCheckArgs) -> Result<Out> {
     let conn = &ctx.conn;
     let lc = land_ctx(conn, &a.ws, &a.local_id)?;
-    let check = eval_landing(conn, &lc.ws, &lc.run, None)?;
+    let input = landing_inputs(conn, &lc.ws, &lc.run, None)?;
+    let target_ref = &lc.ws.target_ref;
+    let (check, target) = if a.close {
+        git::evaluate_landing_for_close(
+            &input.repo,
+            target_ref,
+            input.base,
+            input.head,
+            input.attestation_refs(),
+        )?
+    } else {
+        (
+            git::evaluate_landing(
+                &input.repo,
+                target_ref,
+                input.base,
+                input.head,
+                input.attestation_refs(),
+            )?,
+            None,
+        )
+    };
     let do_record = a.record || a.close;
     let mut recorded: Option<Landing> = None;
     let mut closed_outcome: Option<ops::UnitStateOutcome> = None;
@@ -52,6 +75,39 @@ pub(crate) fn land_check(ctx: &Ctx, a: &LandCheckArgs) -> Result<Out> {
                 )],
             });
         }
+        let proof_key = |r: &Run| (r.id.clone(), r.base_sha.clone(), r.head_sha.clone());
+        let mut verified = HashMap::new();
+        if let Some(target) = target {
+            verified.insert(proof_key(&lc.run), (input.attestation.clone(), target));
+        }
+        let mut live = |_: &Unit, run: &Run| {
+            let key = proof_key(run);
+            let input = landing_inputs(conn, &lc.ws, run, None)?;
+            // Close Guard still verifies the current proof inputs, including the
+            // tip of the target ref, at each call site.
+            if let Some((att, target)) = verified.get(&key) {
+                if *att == input.attestation
+                    && git::resolve_ref(&input.repo, target_ref)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        == Some(target)
+                {
+                    return Ok(true);
+                }
+            }
+            let (check, target) = git::evaluate_landing_for_close(
+                &input.repo,
+                target_ref,
+                input.base,
+                input.head,
+                input.attestation_refs(),
+            )?;
+            if let Some(target) = target.filter(|_| check.rung.is_solid()) {
+                verified.insert(key, (input.attestation, target));
+            }
+            Ok(check.rung.is_solid())
+        };
         if a.close {
             // Check Close Guard BEFORE writing a landing row so a refused `--close` never
             // leaves a partial landing mutation behind.
@@ -64,7 +120,7 @@ pub(crate) fn land_check(ctx: &Ctx, a: &LandCheckArgs) -> Result<Out> {
                     dry_run: true,
                     ..StateOpts::default()
                 },
-                |_u, r| live_solid(conn, &lc.ws, r),
+                &mut live,
             )?;
             if !dry.would_pass {
                 return Err(violations_refusal(
@@ -75,7 +131,7 @@ pub(crate) fn land_check(ctx: &Ctx, a: &LandCheckArgs) -> Result<Out> {
             }
         }
         let persist_att = if check.rung == LandingRung::Attested {
-            recorded_attestation(conn, &lc.run.id).ok().flatten()
+            input.attestation
         } else {
             None
         };
@@ -97,7 +153,7 @@ pub(crate) fn land_check(ctx: &Ctx, a: &LandCheckArgs) -> Result<Out> {
                 &a.local_id,
                 UnitStatus::Done,
                 StateOpts::default(),
-                |_u, r| live_solid(conn, &lc.ws, r),
+                live,
             )?;
             closed_outcome = Some(out);
         }
