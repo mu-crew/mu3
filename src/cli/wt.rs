@@ -240,7 +240,7 @@ pub(crate) fn wt_prune(ctx: &Ctx, a: &WtPruneArgs) -> Result<Out> {
     let managed_root_raw = managed_wt_root(ctx, &ws.name)?;
     let managed_root = std::fs::canonicalize(&managed_root_raw).unwrap_or(managed_root_raw);
     let units = ops::unit_list(conn, &ws.name, None)?;
-    let all_runs = ops::run_list(conn, &ws.name, &RunFilter::default())?;
+    let runs = ops::run_worktrees(conn, ws.id)?;
 
     // Collect every canonical path referenced by an in-flight run so we never delete an active tree.
     let mut active_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -250,18 +250,16 @@ pub(crate) fn wt_prune(ctx: &Ctx, a: &WtPruneArgs) -> Result<Out> {
     let unit_by_id: std::collections::HashMap<i64, &Unit> =
         units.iter().map(|u| (u.id, u)).collect();
 
-    for r in &all_runs {
-        if let Some(p_str) = r.worktree_path.as_deref() {
-            if let Ok(abs) = abs_path(Path::new(p_str)) {
-                let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
-                if r.status.is_blocking() {
-                    active_paths.insert(canon.clone());
-                }
-                if let Some(u) = r.unit_id.and_then(|id| unit_by_id.get(&id).copied()) {
-                    let list = owners.entry(canon).or_default();
-                    if !list.iter().any(|x| x.id == u.id) {
-                        list.push(u);
-                    }
+    for r in &runs {
+        if let Ok(abs) = abs_path(Path::new(&r.worktree_path)) {
+            let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
+            if r.status.is_blocking() {
+                active_paths.insert(canon.clone());
+            }
+            if let Some(u) = r.unit_id.and_then(|id| unit_by_id.get(&id).copied()) {
+                let list = owners.entry(canon).or_default();
+                if !list.iter().any(|x| x.id == u.id) {
+                    list.push(u);
                 }
             }
         }

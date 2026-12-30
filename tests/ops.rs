@@ -2728,3 +2728,130 @@ fn stale_guard_detects_concurrent_mutation_during_landing_check() {
     assert_eq!(err.code(), "STALE_GUARD", "{err}");
     assert_eq!(unit_get(&c1, "w", "u").unwrap().status, UnitStatus::Open);
 }
+
+/// The per-fail correlated search `unit_db_checks` used before it computed the latest pass once.
+const REFERENCE_UNSUPERSEDED: &str = "
+    SELECT f.id FROM runs f
+    WHERE f.unit_id = ?1 AND (f.subject_sha IS ?2 OR f.subject_sha IS NULL)
+      AND ((f.kind = 'review' AND f.verdict = 'fail') OR (f.kind = 'refute' AND f.verdict = 'refuted'))
+      AND NOT EXISTS (
+        SELECT 1 FROM runs p WHERE p.unit_id = f.unit_id
+          AND (p.subject_sha IS ?2 OR (p.subject_sha IS NULL AND f.subject_sha IS NULL))
+          AND ((f.kind = 'review' AND p.kind = 'review' AND p.verdict = 'pass')
+            OR (f.kind = 'refute' AND p.kind = 'refute' AND p.verdict = 'confirmed'))
+          AND p.settle_seq > f.settle_seq)
+    ORDER BY f.settle_seq, f.id";
+
+#[test]
+fn verdict_supersession_matches_the_pairwise_reference() {
+    let (_d, c) = setup();
+    code_unit_ready(&c, "code", "head");
+    add(&c, "goal", UnitKind::Goal); // deliverable 'none': only unpinned verdicts are in scope
+    add(&c, "noise", UnitKind::Work);
+    let units = [("code", Some("head")), ("goal", None)]
+        .map(|(id, scope)| (id, unit_get(&c, "w", id).unwrap().id, scope));
+    let noise = unit_get(&c, "w", "noise").unwrap().id;
+
+    // Every verdict a history can hold: kind x outcome x pinned / unpinned / other subject.
+    let mut alphabet = Vec::new();
+    for (kind, verdict) in [
+        ("review", "pass"),
+        ("review", "fail"),
+        ("refute", "confirmed"),
+        ("refute", "refuted"),
+        ("refute", "unverified"),
+    ] {
+        for subject in [Some("head"), None, Some("other")] {
+            alphabet.push((kind, verdict, subject));
+        }
+    }
+    let n = alphabet.len();
+
+    let insert = |unit: i64, i: usize, choice: usize, seq: Option<i64>| {
+        let (kind, verdict, subject) = alphabet[choice];
+        c.prepare_cached(
+            "INSERT INTO runs (id, workstream_id, unit_id, kind, status, verdict, subject_sha,
+                               settle_seq, created_at)
+             VALUES (?1, 1, ?2, ?3, 'done', ?4, ?5, ?6, 't')",
+        )
+        .unwrap()
+        .execute(rusqlite::params![
+            format!("v{unit}-{i:02}"),
+            unit,
+            kind,
+            verdict,
+            subject,
+            seq
+        ])
+        .unwrap();
+    };
+    // How many histories left some fail standing / cleared every fail they had.
+    let (mut standing, mut cleared) = (0, 0);
+    let mut check = |history: &[(usize, Option<i64>)]| {
+        let tx = c.unchecked_transaction().unwrap();
+        // Later passes on another unit must never count.
+        for choice in 0..n {
+            insert(noise, choice, choice, Some(1_000));
+        }
+        for (local_id, unit, scope) in units {
+            for (i, (choice, seq)) in history.iter().enumerate() {
+                insert(unit, i, *choice, *seq);
+            }
+            let expected: Vec<String> = c
+                .prepare_cached(REFERENCE_UNSUPERSEDED)
+                .unwrap()
+                .query_map(rusqlite::params![unit, scope], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let opts = StateOpts {
+                dry_run: true,
+                ..Default::default()
+            };
+            let out = unit_state(&c, "w", local_id, UnitStatus::Done, opts, solid).unwrap();
+            let actual: Vec<String> = out
+                .violations
+                .iter()
+                .filter(|v| v.code == "UNSUPERSEDED_FAIL_VERDICT")
+                .flat_map(|v| v.details["runs"].as_array().unwrap())
+                .map(|r| r["run"].as_str().unwrap().to_string())
+                .collect();
+            let shown: Vec<_> = history.iter().map(|(c, s)| (alphabet[*c], s)).collect();
+            assert_eq!(actual, expected, "{local_id}: {shown:?}");
+            let has_fail = shown.iter().any(|((_, v, s), _)| {
+                ["fail", "refuted"].contains(v) && (*s == scope || s.is_none())
+            });
+            standing += usize::from(!expected.is_empty());
+            cleared += usize::from(has_fail && expected.is_empty());
+        }
+        tx.rollback().unwrap();
+    };
+
+    // Every ordered history of up to three verdicts.
+    check(&[]);
+    for a in 0..n {
+        check(&[(a, Some(1))]);
+        for b in 0..n {
+            check(&[(a, Some(1)), (b, Some(2))]);
+            for d in 0..n {
+                check(&[(a, Some(1)), (b, Some(2)), (d, Some(3))]);
+            }
+        }
+    }
+    // Longer interleaved histories, with settle order unrelated to insertion order, ties, and
+    // verdicts that never got a `settle_seq` (fixed-seed LCG, so failures reproduce).
+    let mut state = 0x5eed_u64;
+    let mut rand = |bound: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % bound
+    };
+    for _ in 0..1_000 {
+        let history: Vec<_> = (0..4 + rand(12))
+            .map(|_| (rand(n), Some(rand(12) as i64).filter(|s| *s > 0)))
+            .collect();
+        check(&history);
+    }
+    assert!(standing > 1_000 && cleared > 100, "{standing} / {cleared}");
+}

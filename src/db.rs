@@ -240,6 +240,24 @@ const LOOKUP_INDEXES: &[(&str, &str)] = &[
         "CREATE INDEX IF NOT EXISTS idx_effects_pending_exp
            ON effects(deadline_at) WHERE status = 'pending'",
     ),
+    // Sparse attention rows for `next` / `status` counts. SQLite uses a partial index only when
+    // the query repeats its WHERE terms verbatim, so keep them in sync with `ops`.
+    (
+        "idx_runs_ws_in_flight",
+        "CREATE INDEX IF NOT EXISTS idx_runs_ws_in_flight
+           ON runs(workstream_id) WHERE status IN ('reserved','running','unknown')",
+    ),
+    (
+        "idx_runs_ws_undisposed",
+        "CREATE INDEX IF NOT EXISTS idx_runs_ws_undisposed
+           ON runs(workstream_id) WHERE status = 'done' AND disposition IS NULL
+             AND (kind = 'explore' OR (kind = 'work' AND wave IS NOT NULL))",
+    ),
+    (
+        "idx_events_ws_human_needed",
+        "CREATE INDEX IF NOT EXISTS idx_events_ws_human_needed
+           ON events(workstream_id) WHERE kind = 'human_needed'",
+    ),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);

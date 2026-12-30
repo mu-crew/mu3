@@ -12,10 +12,13 @@ use rusqlite::{Connection, ErrorCode};
 use serde_json::{json, Map, Value};
 use tempfile::{tempdir, TempDir};
 
-const INDEXES: [&str; 3] = [
+const INDEXES: [&str; 6] = [
     "idx_edges_blocked_blocker",
     "idx_effects_pending_exp",
+    "idx_events_ws_human_needed",
     "idx_runs_unit_lookup",
+    "idx_runs_ws_in_flight",
+    "idx_runs_ws_undisposed",
 ];
 
 // ---------------------------------------------------------------------------
@@ -241,6 +244,114 @@ fn hot_queries_use_lookup_indexes_and_never_scan_a_table() {
             "{index} is unused by: {plans:#?}"
         );
     }
+}
+
+/// SQLite only picks a partial index when the query repeats its terms, and breaks cost ties by
+/// index order, which differs between a fresh and an upgraded database.
+#[test]
+fn attention_queries_use_the_sparse_partial_indexes() {
+    let (_dir, fresh) = temp_db();
+    populate(&open_db(&fresh).unwrap());
+    let (_dir2, legacy) = temp_db();
+    populate(&legacy_db(&legacy));
+    let upgrading = open_db(&legacy).unwrap();
+
+    let open = |p| open_db(p).unwrap();
+    for (label, mut c) in [
+        ("fresh", open(&fresh)),
+        ("upgrading", upgrading),
+        ("upgraded", open(&legacy)),
+    ] {
+        let plans = plans(&mut c, |c| {
+            next_queue(c, Some("w")).unwrap();
+            status_header(c, "w", 0).unwrap();
+            status_human_needed(c, "w").unwrap();
+        });
+        // (predicate, partial index, statements by workstream that have it)
+        for (predicate, index, expected) in [
+            ("kind = 'human_needed'", "idx_events_ws_human_needed", 3),
+            (
+                "status IN ('reserved','running','unknown')",
+                "idx_runs_ws_in_flight",
+                4,
+            ),
+            (
+                "disposition IS NULL AND (kind = 'explore' OR (kind = 'work' AND wave IS NOT NULL))",
+                "idx_runs_ws_undisposed",
+                2,
+            ),
+        ] {
+            let mut found = 0;
+            for (sql, plan) in &plans {
+                let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                // The guard's standalone arms (`unit_id IS NULL`) and the per-unit checks are already
+                // narrow lookups by unit.
+                if sql.contains("workstream_id = ")
+                    && !sql.contains("unit_id IS NULL")
+                    && !sql.contains("FROM units")
+                    && sql.replace("r.", "").contains(predicate)
+                {
+                    found += 1;
+                    assert!(
+                        plan.iter().any(|l| l.contains(index)),
+                        "{label}: {index} unused by {sql}: {plan:#?}"
+                    );
+                }
+            }
+            assert_eq!(found, expected, "{label}: {index}: {plans:#?}");
+        }
+    }
+}
+
+#[test]
+fn stats_and_worktree_projections_match_the_full_runs() {
+    let (_dir, path) = temp_db();
+    let mut c = open_db(&path).unwrap();
+    populate(&c);
+    c.execute_batch(
+        "UPDATE runs SET worktree_path = '/wt/' || unit_id WHERE kind = 'work';
+         UPDATE runs SET provider = 'p', model = 'm' WHERE kind = 'review';",
+    )
+    .unwrap();
+    let runs = run_list(&c, "w", &RunFilter::default()).unwrap();
+
+    let ws = ws_get(&c, "w").unwrap();
+    let key = |unit, status, path: &str| (unit, status, path.to_string());
+    let projected: Vec<_> = run_worktrees(&c, ws.id)
+        .unwrap()
+        .iter()
+        .map(|r| key(r.unit_id, r.status, &r.worktree_path))
+        .collect();
+    let full: Vec<_> = runs
+        .iter()
+        .filter_map(|r| Some(key(r.unit_id, r.status, r.worktree_path.as_deref()?)))
+        .collect();
+    assert!(!full.is_empty());
+    assert_eq!(projected, full);
+
+    let reads = plans(&mut c, |c| {
+        let stats = ws_stats(c, "w").unwrap();
+        assert_eq!(stats["runs"]["total"], runs.len());
+        assert_eq!(
+            stats["landings"],
+            json!({ "code_units": 4, "solid_units": 1 })
+        );
+        assert_eq!(
+            stats["reviews"]["rounds_by_unit"],
+            json!({ "landed": 2, "failing": 1 })
+        );
+        assert_eq!(stats["models"][1]["by_kind"], json!({ "review": 3 }));
+        run_worktrees(c, ws.id).unwrap();
+    });
+    for (sql, _) in &reads {
+        let wide = sql.contains("evidence") || sql.contains("summary");
+        assert!(!wide, "loads wide run columns: {sql}");
+    }
+
+    // A landing of an older head is not solid for the current run.
+    c.execute_batch("UPDATE runs SET head_sha = 'moved' WHERE head_sha = 'h1'")
+        .unwrap();
+    assert_eq!(ws_stats(&c, "w").unwrap()["landings"]["solid_units"], 0);
 }
 
 // ---------------------------------------------------------------------------

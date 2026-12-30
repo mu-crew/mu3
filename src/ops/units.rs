@@ -511,16 +511,23 @@ pub(super) fn unit_db_checks(conn: &Connection, unit: &Unit) -> Result<DbChecks>
             // A verdict with `subject_sha IS NULL` is not pinned to any commit, so for a code
             // unit it counts against the current run too (it must not silently escape).
             // A pass only supersedes a fail of the *same kind* (review pass <-> review fail,
-            // refute confirmed <-> refute refuted) and of the same subject.
-            "SELECT f.id, f.kind, f.verdict, f.settle_seq FROM runs f
+            // refute confirmed <-> refute refuted) and of the same subject: an unpinned pass
+            // clears unpinned fails only, a pinned pass clears both.
+            // `passes` holds the latest pass per kind, computed once instead of per fail.
+            "WITH passes AS MATERIALIZED (
+               SELECT kind,
+                      MAX(settle_seq) AS any_seq,
+                      MAX(CASE WHEN subject_sha IS ?2 THEN settle_seq END) AS pinned_seq
+               FROM runs
+               WHERE unit_id = ?1 AND (subject_sha IS ?2 OR subject_sha IS NULL)
+                 AND ((kind = 'review' AND verdict = 'pass') OR (kind = 'refute' AND verdict = 'confirmed'))
+               GROUP BY kind)
+             SELECT f.id, f.kind, f.verdict, f.settle_seq FROM runs f
              WHERE f.unit_id = ?1 AND (f.subject_sha IS ?2 OR f.subject_sha IS NULL)
                AND ((f.kind = 'review' AND f.verdict = 'fail') OR (f.kind = 'refute' AND f.verdict = 'refuted'))
                AND NOT EXISTS (
-                 SELECT 1 FROM runs p WHERE p.unit_id = f.unit_id
-                   AND (p.subject_sha IS ?2 OR (p.subject_sha IS NULL AND f.subject_sha IS NULL))
-                   AND ((f.kind = 'review' AND p.kind = 'review' AND p.verdict = 'pass')
-                     OR (f.kind = 'refute' AND p.kind = 'refute' AND p.verdict = 'confirmed'))
-                   AND p.settle_seq > f.settle_seq)
+                 SELECT 1 FROM passes p WHERE p.kind = f.kind
+                   AND CASE WHEN f.subject_sha IS NULL THEN p.any_seq ELSE p.pinned_seq END > f.settle_seq)
              ORDER BY f.settle_seq, f.id",
         )?;
         let failing: Vec<Value> = qall(&mut stmt, params![unit.id, scope], |r| {

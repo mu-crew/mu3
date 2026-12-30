@@ -10,6 +10,15 @@
   on the same database.
 - `mu3 status --section summary` and `--section dag` no longer load the full snapshot or the wide
   run list (with each run's `summary` and `evidence`). Output is unchanged.
+- `mu3 next`, `mu3 status` and the Close Guard compute the latest superseding verdict once per unit
+  instead of once per failed verdict, so units with thousands of reviews no longer take quadratic
+  time.
+- `mu3 next` and the `mu3 status` counts find in-flight runs, undisposed arms and `human_needed`
+  events through three small partial indexes, added on open like the lookup indexes above.
+- `mu3 ws stats` and `mu3 wt prune` load only the run columns they use, not `summary` and
+  `evidence`. Output is unchanged.
+- The DAG layout snippet in the visuals recipe looks up blockers in a map built once instead of
+  filtering all edges per node.
 
 ### Fixed
 

@@ -48,7 +48,8 @@ model, status, link to the T3 thread. (4) Filterable, sortable unit table.
 
 ```js
 // col = longest blocker chain; edges: blocker -> blocked
-const col = {}; const c = id => col[id] ??= 1 + Math.max(-1, ...DATA.edges.filter(e => e.blocked === id).map(e => c(e.blocker)));
+const incoming = Object.create(null); for (const e of DATA.edges) (incoming[e.blocked] ??= []).push(e.blocker);
+const col = Object.create(null); const c = id => col[id] ??= 1 + Math.max(-1, ...(incoming[id] ?? []).map(c));
 const rows = {}; // per col: index -> y
 // node (x = col*190, y = row*56); edge: M x1,y1 C x1+60,y1 x2-60,y2 x2,y2
 ```

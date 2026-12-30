@@ -119,6 +119,30 @@ pub fn run_list(conn: &Connection, ws_name: &str, filter: &RunFilter<'_>) -> Res
     )
 }
 
+/// Where one run worked (no `summary`/`evidence`), for worktree ownership checks.
+#[derive(Debug, Clone)]
+pub struct RunWorktree {
+    pub unit_id: Option<i64>,
+    pub status: RunStatus,
+    pub worktree_path: String,
+}
+
+/// The workstream's runs that recorded a worktree, in [`run_list`] order.
+pub fn run_worktrees(conn: &Connection, ws_id: i64) -> Result<Vec<RunWorktree>> {
+    let mut stmt = conn.prepare(
+        "SELECT unit_id, status, worktree_path FROM runs
+         WHERE workstream_id = ?1 AND worktree_path IS NOT NULL
+         ORDER BY created_at, rowid",
+    )?;
+    qall(&mut stmt, [ws_id], |r| {
+        Ok(RunWorktree {
+            unit_id: r.get(0)?,
+            status: en(&r.get::<_, String>(1)?, RunStatus::parse)?,
+            worktree_path: r.get(2)?,
+        })
+    })
+}
+
 /// Loads a run plus its workstream/unit and enforces the shared
 /// "closed workstream / done unit" refusals for run mutations.
 fn load_run_ctx(
