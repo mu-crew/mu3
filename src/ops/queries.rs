@@ -119,7 +119,8 @@ pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextIt
     for ws in &wss {
         let mut stmt = conn.prepare_cached(
             "SELECT r.id, u.local_id, r.status FROM runs r LEFT JOIN units u ON u.id = r.unit_id
-             WHERE r.workstream_id = ?1 AND (r.status = 'unknown' OR (r.status = 'reserved' AND r.created_at < ?2))
+             WHERE r.workstream_id = ?1 AND r.status IN ('reserved','running','unknown')
+               AND (r.status = 'unknown' OR (r.status = 'reserved' AND r.created_at < ?2))
              ORDER BY r.created_at, r.rowid",
         )?;
         let rows: Vec<(String, Option<String>, String)> =
@@ -381,6 +382,18 @@ impl StatusSection {
     }
 }
 
+/// The run columns `ws stats` aggregates (no `summary`/`evidence`).
+struct StatsRun {
+    id: String,
+    unit_id: Option<i64>,
+    kind: RunKind,
+    status: RunStatus,
+    verdict: Option<Verdict>,
+    provider: Option<String>,
+    model: Option<String>,
+    head_sha: Option<String>,
+}
+
 /// Pre-aggregated workstream metrics (review rounds, first-pass rate, model breakdown, landings).
 pub fn ws_stats(conn: &Connection, ws_name: &str) -> Result<Value> {
     let ws = ws_get(conn, ws_name)?;
@@ -390,7 +403,28 @@ pub fn ws_stats(conn: &Connection, ws_name: &str) -> Result<Value> {
         ))?;
         qall(&mut stmt, [ws.id], unit_row)?
     };
-    let runs = run_list(conn, ws_name, &RunFilter::default())?;
+    let runs = {
+        let mut stmt = conn.prepare(
+            "SELECT id, unit_id, kind, status, verdict, provider, model, head_sha
+             FROM runs WHERE workstream_id = ?1 ORDER BY created_at, rowid",
+        )?;
+        qall(&mut stmt, [ws.id], |r| {
+            Ok(StatsRun {
+                id: r.get(0)?,
+                unit_id: r.get(1)?,
+                kind: en(&r.get::<_, String>(2)?, RunKind::parse)?,
+                status: en(&r.get::<_, String>(3)?, RunStatus::parse)?,
+                verdict: opt_en(r.get(4)?, Verdict::parse)?,
+                provider: r.get(5)?,
+                model: r.get(6)?,
+                head_sha: r.get(7)?,
+            })
+        })?
+    };
+    let head_by_run: HashMap<&str, Option<&str>> = runs
+        .iter()
+        .map(|r| (r.id.as_str(), r.head_sha.as_deref()))
+        .collect();
     let local_by_id: HashMap<i64, &str> =
         units.iter().map(|u| (u.id, u.local_id.as_str())).collect();
 
@@ -410,10 +444,7 @@ pub fn ws_stats(conn: &Connection, ws_name: &str) -> Result<Value> {
         if u.deliverable == Deliverable::Code {
             code_units += 1;
             if let Some(cur_id) = u.current_run_id.as_deref() {
-                let cur_head = runs
-                    .iter()
-                    .find(|r| r.id == cur_id)
-                    .and_then(|r| r.head_sha.as_deref());
+                let cur_head = head_by_run.get(cur_id).copied().flatten();
                 if landing_latest(conn, u.id, Some(cur_id))?
                     .is_some_and(|l| l.rung.is_solid() && l.source_sha.as_deref() == cur_head)
                 {
@@ -589,12 +620,17 @@ pub fn status_header(
         "SELECT COUNT(*) FROM runs WHERE workstream_id = ?1
            AND status IN ('reserved','running','unknown')",
     )?;
+    // `+wave` keeps SQLite off the dense `(workstream_id, wave)` index, so that each half uses its
+    // sparse partial index.
     let open_waves = count(
         "SELECT COUNT(*) FROM (
-           SELECT DISTINCT unit_id, wave FROM runs
-           WHERE workstream_id = ?1 AND wave IS NOT NULL AND kind IN ('work','explore')
-             AND (status IN ('reserved','running','unknown')
-                  OR (status = 'done' AND disposition IS NULL)))",
+           SELECT unit_id, wave FROM runs
+           WHERE workstream_id = ?1 AND +wave IS NOT NULL AND kind IN ('work','explore')
+             AND status IN ('reserved','running','unknown')
+           UNION
+           SELECT unit_id, wave FROM runs
+           WHERE workstream_id = ?1 AND +wave IS NOT NULL AND status = 'done' AND disposition IS NULL
+             AND (kind = 'explore' OR (kind = 'work' AND wave IS NOT NULL)))",
     )?;
     let human = count(
         "SELECT COUNT(*) FROM events e WHERE workstream_id = ?1 AND kind = 'human_needed'
