@@ -202,6 +202,37 @@ pub(crate) fn eval_landing(
     run: &Run,
     attestation: Option<(String, String)>,
 ) -> Result<LandingCheck> {
+    let input = landing_inputs(conn, ws, run, attestation)?;
+    git::evaluate_landing(
+        &input.repo,
+        &ws.target_ref,
+        input.base,
+        input.head,
+        input.attestation_refs(),
+    )
+}
+
+struct LandingInputs<'a> {
+    repo: PathBuf,
+    base: &'a str,
+    head: &'a str,
+    attestation: Option<(String, String)>,
+}
+
+impl LandingInputs<'_> {
+    fn attestation_refs(&self) -> Option<(&str, &str)> {
+        self.attestation
+            .as_ref()
+            .map(|(b, l)| (b.as_str(), l.as_str()))
+    }
+}
+
+fn landing_inputs<'a>(
+    conn: &Connection,
+    ws: &Workstream,
+    run: &'a Run,
+    attestation: Option<(String, String)>,
+) -> Result<LandingInputs<'a>> {
     let repo = ws_repo(ws)?;
     let (Some(base), Some(head)) = (run.base_sha.as_deref(), run.head_sha.as_deref()) else {
         return Err(guard(
@@ -213,17 +244,16 @@ pub(crate) fn eval_landing(
             json!({ "run": run.id, "base_sha": run.base_sha, "head_sha": run.head_sha }),
         ));
     };
-    let att = match attestation {
+    let attestation = match attestation {
         Some(a) => Some(a),
         None => recorded_attestation(conn, &run.id)?,
     };
-    git::evaluate_landing(
-        &repo,
-        &ws.target_ref,
+    Ok(LandingInputs {
+        repo,
         base,
         head,
-        att.as_ref().map(|(b, l)| (b.as_str(), l.as_str())),
-    )
+        attestation,
+    })
 }
 
 /// Closure body for `ops::unit_state` / `ops::ws_close`.

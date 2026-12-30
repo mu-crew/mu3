@@ -66,6 +66,10 @@ fn run_bin_in(env: &Env, home: Option<&Path>, args: &[&str]) -> Res {
     if let Some(h) = home {
         cmd.env("HOME", h);
     }
+    run_command(cmd, env, args)
+}
+
+fn run_command(mut cmd: Command, env: &Env, args: &[&str]) -> Res {
     let out = cmd
         .arg("--db")
         .arg(&env.db)
@@ -92,6 +96,47 @@ fn run_bin_in(env: &Env, home: Option<&Path>, args: &[&str]) -> Res {
         "{raw} (exit {code})"
     );
     Res { code, json, raw }
+}
+
+/// Count child Git invocations while running the real Git executable.
+fn count_git_calls(env: &Env, home: Option<&Path>, args: &[&str]) -> (Res, usize) {
+    run_with_git_wrapper(env, home, "exec \"$MU3_TEST_REAL_GIT\" \"$@\"", args)
+}
+
+fn run_with_git_wrapper(env: &Env, home: Option<&Path>, body: &str, args: &[&str]) -> (Res, usize) {
+    let dir = tempdir().unwrap();
+    let wrapper = dir.path().join("git");
+    let log = dir.path().join("calls");
+    let path = std::env::var_os("PATH").unwrap();
+    let real_git = std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git on PATH");
+    fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nprintf 'git\\n' >> \"$MU3_TEST_GIT_LOG\"\n{body}\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mu3"));
+    cmd.env_remove("MU3_DB").env_remove("XDG_STATE_HOME");
+    cmd.env(
+        "PATH",
+        std::env::join_paths(
+            [dir.path().to_path_buf()]
+                .into_iter()
+                .chain(std::env::split_paths(&path)),
+        )
+        .unwrap(),
+    )
+    .env("MU3_TEST_REAL_GIT", real_git)
+    .env("MU3_TEST_GIT_LOG", &log);
+    if let Some(home) = home {
+        cmd.env("HOME", home);
+    }
+    let result = run_command(cmd, env, args);
+    let calls = fs::read_to_string(log).unwrap().lines().count();
+    (result, calls)
 }
 
 /// Run and require success.
@@ -388,8 +433,20 @@ fn full_local_coding_lifecycle() {
         r.raw
     );
 
-    let r = ok(&e, &["unit", "state", "--ws", "lc", "t1", "done"]);
-    assert_eq!(r.data()["unit"]["status"], "done");
+    let (closed, calls) = count_git_calls(
+        &e,
+        None,
+        &["land", "check", "--ws", "lc", "t1", "--record", "--close"],
+    );
+    assert_eq!(closed.code, 0, "{}", closed.raw);
+    assert_eq!(closed.data()["rung"], "attested");
+    assert_eq!(closed.data()["landing"]["landed_sha"], landed);
+    assert_eq!(closed.data()["landing"]["landed_base_sha"], main0);
+    assert_eq!(closed.data()["unit_state"], "done");
+    assert!(
+        calls <= 20,
+        "closing an attested landing spawned {calls} Git processes"
+    );
     let r = ok(&e, &["unit", "state", "--ws", "lc", "goal", "done"]);
     assert_eq!(r.data()["unit"]["status"], "done");
 
@@ -2478,13 +2535,198 @@ fn ws_init_refuses_shallow_repo_and_doctor_checks_repos() {
     // After unshallowing, ws init succeeds and doctor reports repos ok.
     git(&shallow, &["fetch", "--unshallow"]);
     ok(&e, &["ws", "init", "sh-ws", "--repo", s(&shallow)]);
+    ok(&e, &["ws", "init", "shared", "--repo", s(&shallow)]);
     let home = home_with(&e, &[]);
     assert_eq!(run_bin_in(&e, Some(&home), &["init"]).code, 0);
-    let doc = run_bin_in(&e, Some(&home), &["doctor"]);
+    let (doc, calls) = count_git_calls(&e, Some(&home), &["doctor"]);
     assert_eq!(doc.code, 0, "{}", doc.raw);
     assert_eq!(doc.data()["healthy"], true, "{}", doc.raw);
     assert_eq!(doc.data()["checks"][2]["name"], "repos");
-    assert_eq!(doc.data()["checks"][2]["detail"]["complete"], 1);
+    assert_eq!(
+        doc.data()["checks"][2]["detail"],
+        serde_json::json!({
+            "checked": 2, "complete": 2, "issues": 0
+        })
+    );
+    assert!(
+        calls <= 5,
+        "doctor spawned {calls} Git processes for one shared repo"
+    );
+}
+
+fn settled_work(e: &Env, repo: &Path, ws: &str, unit: &str) -> (String, String) {
+    let wt = add_worktree(e, repo, unit, unit);
+    ok(e, &["unit", "add", "--ws", ws, unit, unit]);
+    let r = ok(e, &["run", "reserve", "--ws", ws, "--unit", unit]);
+    let run = str_of(&r.data()["run"]["id"]);
+    ok(e, &["run", "bind", &run, "--worktree", s(&wt)]);
+    let head = commit_file(&wt, &format!("{unit}.txt"), unit);
+    ok(e, &["run", "settle", &run, "--status", "done"]);
+    (run, head)
+}
+
+#[test]
+fn land_check_close_refuses_a_target_that_moves_after_the_first_proof() {
+    let e = env();
+    let repo = init_repo(&e);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    ok(&e, &["ws", "init", "race", "--repo", s(&repo)]);
+    let (_, head) = settled_work(&e, &repo, "race", "work");
+    git(&repo, &["merge", "--ff-only", &head]);
+
+    let (r, _) = run_with_git_wrapper(
+        &e,
+        None,
+        r#"
+git_cmd=$MU3_TEST_REAL_GIT
+"$git_cmd" "$@" || exit $?
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -C) repo=$2; shift ;;
+        merge-base)
+            if [ "$2" = "--is-ancestor" ]; then
+                "$git_cmd" -C "$repo" update-ref refs/heads/main "$3^"
+            fi
+            break ;;
+    esac
+    shift
+done
+"#,
+        &[
+            "land", "check", "--ws", "race", "work", "--record", "--close",
+        ],
+    );
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), base);
+    assert_eq!(r.err_code(), "CLOSE_GUARD", "{}", r.raw);
+    assert_eq!(r.violation_codes(), ["LANDING_NOT_SOLID"]);
+    let after = ok(&e, &["land", "check", "--ws", "race", "work"]);
+    assert!(after.data()["last_recorded"].is_null(), "{}", after.raw);
+}
+
+#[test]
+fn ws_close_batches_direct_merges_and_checks_every_other_landing() {
+    let e = env();
+    let repo = init_repo(&e);
+    let ws = "batch";
+    ok(&e, &["ws", "init", ws, "--repo", s(&repo)]);
+
+    const DIRECT: usize = 12;
+    for i in 0..DIRECT {
+        let unit = format!("direct-{i}");
+        let (_, head) = settled_work(&e, &repo, ws, &unit);
+        git(&repo, &["merge", "--no-ff", "-m", &unit, &head]);
+        ok(&e, &["unit", "state", "--ws", ws, &unit, "done"]);
+    }
+    let (direct, direct_calls) = count_git_calls(&e, None, &["ws", "close", ws, "--dry-run"]);
+    assert_eq!(direct.data()["would_pass"], true, "{}", direct.raw);
+
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let (_, source) = settled_work(&e, &repo, ws, "squashed");
+    git(&repo, &["merge", "--squash", &source]);
+    git(&repo, &["commit", "-m", "Squash"]);
+    let landed = git(&repo, &["rev-parse", "HEAD"]);
+    let recorded = ok(
+        &e,
+        &[
+            "land",
+            "record",
+            "--ws",
+            ws,
+            "squashed",
+            "--landed-base-sha",
+            &base,
+            "--landed-sha",
+            &landed,
+        ],
+    );
+    assert_eq!(recorded.data()["landing"]["rung"], "attested");
+    ok(&e, &["unit", "state", "--ws", ws, "squashed", "done"]);
+
+    let (run, source) = settled_work(&e, &repo, ws, "unlanded");
+    ok(
+        &e,
+        &[
+            "unit",
+            "state",
+            "--ws",
+            ws,
+            "unlanded",
+            "done",
+            "--force",
+            "--reason",
+            "Exercise Close Guard",
+        ],
+    );
+    let check_refusal = || {
+        for args in [
+            vec!["ws", "close", ws, "--dry-run"],
+            vec!["ws", "close", ws],
+        ] {
+            let error = refused(&e, &args, 2, "CLOSE_GUARD");
+            assert_eq!(
+                error.json["error"]["details"]["violations"],
+                serde_json::json!([{
+                    "code": "LANDING_NOT_SOLID",
+                    "message": format!("live landing check for unit 'unlanded' run {run} is not solid (landed|attested)"),
+                    "details": { "unit": "unlanded", "run": run, "head_sha": source },
+                }]),
+            );
+        }
+    };
+    check_refusal();
+
+    // Simulate a cleanly observed commit whose object was removed from the local store.
+    git(&repo, &["worktree", "remove", s(&e.root.join("unlanded"))]);
+    git(&repo, &["branch", "-D", "unlanded"]);
+    git(&repo, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&repo, &["gc", "--prune=now"]);
+    let missing = ok(&e, &["land", "check", "--ws", ws, "unlanded"]);
+    assert_eq!(
+        missing.data()["remote_uncollected"],
+        true,
+        "{}",
+        missing.raw
+    );
+    check_refusal();
+
+    ok(
+        &e,
+        &[
+            "unit", "state", "--ws", ws, "unlanded", "rejected", "--reason", "Fixture",
+        ],
+    );
+    git(&repo, &["update-ref", "refs/heads/main", &base, &landed]);
+    let diverged = refused(&e, &["ws", "close", ws, "--dry-run"], 2, "CLOSE_GUARD");
+    assert_eq!(diverged.violation_codes(), ["LANDING_NOT_SOLID"]);
+    assert_eq!(
+        diverged.json["error"]["details"]["violations"][0]["details"]["unit"],
+        "squashed"
+    );
+    git(&repo, &["update-ref", "refs/heads/main", &landed, &base]);
+
+    fs::rename(repo.join(".git"), repo.join(".git-saved")).unwrap();
+    let non_git = refused(&e, &["ws", "close", ws, "--dry-run"], 2, "CLOSE_GUARD");
+    let violations = non_git.json["error"]["details"]["violations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(violations.len(), DIRECT + 1);
+    assert!(
+        violations.iter().all(|v| {
+            v["code"] == "LANDING_CHECK_FAILED" && v["details"]["error_code"] == "GIT_ERROR"
+        }),
+        "{}",
+        non_git.raw
+    );
+    fs::rename(repo.join(".git-saved"), repo.join(".git")).unwrap();
+
+    fs::write(repo.join("untracked.txt"), "dirty checkout").unwrap();
+    let closed = ok(&e, &["ws", "close", ws]);
+    assert_eq!(closed.data()["closed"], true, "{}", closed.raw);
+    assert_eq!(closed.data()["violations"], serde_json::json!([]));
+    assert!(
+        direct_calls <= DIRECT + 8,
+        "ws close spawned {direct_calls} Git processes for {DIRECT} direct merges"
+    );
 }
 
 #[test]
@@ -2675,13 +2917,22 @@ fn dogfood_workflow_wt_inherit_reobserve_review_hints_land_one_shot_stats_and_st
 
     // Fast-forward merge onto main, then one-shot `land check --record --close`.
     git(&repo, &["merge", "--ff-only", &head_v2]);
-    let lc = ok(
+    let before = ok(&e, &["land", "check", "--ws", "df", "u1"]);
+    let (lc, calls) = count_git_calls(
         &e,
+        None,
         &["land", "check", "--ws", "df", "u1", "--record", "--close"],
     );
+    assert_eq!(lc.code, 0, "{}", lc.raw);
+    assert_eq!(lc.data()["check"], before.data()["check"]);
+    assert_eq!(lc.data()["landing"], lc.data()["last_recorded"]);
     assert_eq!(lc.data()["solid"], true, "{}", lc.raw);
     assert_eq!(lc.data()["closed"], true, "{}", lc.raw);
     assert_eq!(lc.data()["unit_state"], "done", "{}", lc.raw);
+    assert!(
+        calls <= 8,
+        "land check --record --close spawned {calls} Git processes"
+    );
 
     // wt prune --dry-run reports u1 removable, then wt prune removes it.
     let pd = ok(&e, &["wt", "prune", "--ws", "df", "--dry-run"]);
