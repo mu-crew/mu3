@@ -506,6 +506,12 @@ pub(crate) fn run_reobserve(ctx: &Ctx, a: &RunReobserveArgs) -> Result<Out> {
         Some(p) => Some(abs_path(p)?),
         None => None,
     };
+    // Wait for any in-flight `run fetch` of this run to be verified, as `run settle` does.
+    let _fetch_lock: Option<File> = if run.host_id.is_some() || run.workspace_id.is_some() {
+        Some(lock_fetch(ctx, &run)?)
+    } else {
+        None
+    };
     let obs =
         observe_run(conn, &run, wt_override.as_deref(), workspace.as_ref())?.ok_or_else(|| {
             guard(
@@ -533,6 +539,7 @@ pub(crate) fn run_reobserve(ctx: &Ctx, a: &RunReobserveArgs) -> Result<Out> {
     } else {
         match ensure_head_local(conn, &run, &ws, &obs.head_sha) {
             Ok(()) => (ws.repo.as_deref(), None),
+            Err(e) if is_fetch_rejection(&e) => return Err(e),
             Err(e) => (None, Some(e.to_string())),
         }
     };

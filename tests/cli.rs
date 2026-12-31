@@ -4673,6 +4673,39 @@ fn run_settle_waits_for_a_fetch_of_the_same_run() {
 }
 
 #[test]
+fn run_reobserve_refuses_a_rejected_link_fetch() {
+    let r = remote_run();
+    let collected = format!("refs/mu3/{}", r.run);
+    let reobserve = ["run", "reobserve", &r.run];
+    fs::write(&r.mode, "good").unwrap();
+    ok(&r.e, &["run", "settle", &r.run, "--status", "done"]);
+
+    git(&r.repo, &["update-ref", "-d", &collected]);
+    fs::write(&r.mode, "none").unwrap();
+    refused(&r.e, &reobserve, 2, "FETCH_VERIFY_FAILED");
+    fs::write(&r.mode, "both").unwrap();
+    refused(&r.e, &reobserve, 2, "TARGET_REF_MOVED");
+    git(&r.repo, &["update-ref", "refs/heads/main", &r.base]);
+    fs::write(&r.mode, "good").unwrap();
+    ok(&r.e, &reobserve);
+
+    // It also waits for a concurrent fetch, whose head is not verified yet.
+    git(&r.repo, &["update-ref", "-d", &collected]);
+    fs::write(&r.mode, "slow").unwrap();
+    let moved = r.mode.with_extension("moved");
+    std::thread::scope(|scope| {
+        let fetch = scope.spawn(|| run_bin(&r.e, &["run", "fetch", &r.run]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !moved.exists() {
+            assert!(std::time::Instant::now() < deadline, "no fetch started");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        refused(&r.e, &reobserve, 2, "TARGET_REF_MOVED");
+        assert_eq!(fetch.join().unwrap().err_code(), "TARGET_REF_MOVED");
+    });
+}
+
+#[test]
 fn unusual_database_paths_never_select_another_database() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;

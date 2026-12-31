@@ -25,9 +25,10 @@
   while they verify it.
 - `mu3 land check --close` records the landing and closes the unit in one transaction, so a refused
   close leaves no landing behind. It refuses when the unit moved to another run in the meantime.
-- `mu3 run settle` refuses when `link.fetch` moved the target ref or did not leave the head at
-  `refs/mu3/<run_id>`, and keeps refusing while the target ref still contains a head put there by
-  such a fetch. It waits for a concurrent `mu3 run fetch` of the same run to be verified.
+- `mu3 run settle` and `mu3 run reobserve` refuse when `link.fetch` moved the target ref or did not
+  leave the head at `refs/mu3/<run_id>`, and keep refusing while the target ref still contains a
+  head put there by such a fetch. They wait for a concurrent `mu3 run fetch` of the same run to be
+  verified.
 - `mu3 run reserve` refuses workspaces that are not active or belong to another workstream.
 - Concurrent `mu3 run bind` calls can no longer leave a run with one workspace's ID and another's head.
 - `mu3 next` no longer suggests closing a unit based on the landing of an earlier head, or starting
