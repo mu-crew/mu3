@@ -143,7 +143,9 @@ fn hello_handshake_registers_plugin_and_digest_change_is_refused_until_update() 
     let p = e.bin_dir.join("plug");
     write_exe(&p, &script("", "v1"), 0o700);
 
-    let rec = register_plugin(&e.conn, "fake", &argv(&p), false).unwrap();
+    let mut registered = argv(&p.canonicalize().unwrap());
+    registered.extend(["--profile".to_owned(), "two words".to_owned()]);
+    let rec = register_plugin(&e.conn, "fake", &registered, false).unwrap();
     assert_eq!(rec.protocol_version, 1);
     assert!(rec.seams.get("host").is_some());
     assert_eq!(
@@ -176,6 +178,12 @@ fn hello_handshake_registers_plugin_and_digest_change_is_refused_until_update() 
         "{err:?}"
     );
     assert_eq!(err.exit_code(), 2);
+    let expected = ["mu3", "plugin", "add", "fake", "--update", "--"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(registered.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(err.next_hints()[0].argv, expected);
     // mutating calls refuse too and leave no effect row behind.
     let err = call_mutating_rpc(
         &e.conn,
@@ -194,16 +202,13 @@ fn hello_handshake_registers_plugin_and_digest_change_is_refused_until_update() 
         .query_row("SELECT COUNT(*) FROM effects", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 0);
-    // Re-adding without --update is still refused.
-    assert_eq!(
-        register_plugin(&e.conn, "fake", &argv(&p), false)
-            .unwrap_err()
-            .code(),
-        "PLUGIN_DIGEST_CHANGED"
-    );
+    // Re-adding without --update is still refused and preserves the registered args.
+    let err = register_plugin(&e.conn, "fake", &argv(&p), false).unwrap_err();
+    assert_eq!(err.code(), "PLUGIN_DIGEST_CHANGED");
+    assert_eq!(err.next_hints()[0].argv, expected);
 
     // Explicit update re-pins; calls work again.
-    let updated = register_plugin(&e.conn, "fake", &argv(&p), true).unwrap();
+    let updated = register_plugin(&e.conn, "fake", &registered, true).unwrap();
     assert_ne!(updated.digest_sha256, rec.digest_sha256);
     invoke_rpc(&e.conn, "fake", "plugin.hello", json!({}), None).unwrap();
 }
@@ -799,4 +804,91 @@ fn reconcile_refuses_in_flight_pending_effect() {
         .unwrap();
     let err = reconcile_effect(&e.conn, "eff-live").unwrap_err();
     assert_eq!(err.code(), "EFFECT_STILL_RUNNING", "{err}");
+}
+
+#[test]
+fn manual_resolution_rolls_back_with_audit_insert() {
+    let e = env();
+    insert_plugin_row(&e.conn, "p");
+    insert_effect(&e.conn, "audit", "p", "unknown", "2020-01-01T00:00:00.000Z");
+    let ws = mu3::ops::ws_init(&e.conn, "audit", None, "main", "refs/heads/main", None).unwrap();
+    e.conn
+        .execute(
+            "UPDATE effects SET workstream_id = ?1 WHERE effect_id = 'audit'",
+            [ws.id],
+        )
+        .unwrap();
+    e.conn
+        .execute_batch(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON events WHEN NEW.kind = 'mutation'
+         BEGIN SELECT RAISE(ABORT, 'audit insert failed'); END;",
+        )
+        .unwrap();
+
+    let err = resolve_effect_manual(&e.conn, "audit", false, "checked manually").unwrap_err();
+    assert!(err.to_string().contains("audit insert failed"));
+    assert_eq!(effect_status(&e.conn, "audit").0, "unknown");
+    e.conn.execute_batch("DROP TRIGGER fail_audit").unwrap();
+    resolve_effect_manual(&e.conn, "audit", false, "checked manually").unwrap();
+    let (count, body): (i64, String) = e
+        .conn
+        .query_row(
+            "SELECT COUNT(*), body FROM events WHERE kind = 'mutation'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert!(body.contains("checked manually"));
+}
+
+#[test]
+fn reconcile_preserves_manual_resolution_during_rpc() {
+    let e = env();
+    let p = e.bin_dir.join("plug");
+    let entered = e._dir.path().join("entered");
+    let resume = e._dir.path().join("resume");
+    let arms = r#"  *'"method":"effect.reconcile"'*)
+    touch "$1"
+    while [ ! -f "$2" ]; do sleep 0.01; done
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"state":"applied","result":{"host_ref":"stale"}}}\n' "$id" ;;"#;
+    write_exe(&p, &script(arms, "v1"), 0o700);
+    register_plugin(
+        &e.conn,
+        "fake",
+        &[
+            argv(&p)[0].clone(),
+            entered.display().to_string(),
+            resume.display().to_string(),
+        ],
+        false,
+    )
+    .unwrap();
+    insert_effect(
+        &e.conn,
+        "race",
+        "fake",
+        "unknown",
+        "2020-01-01T00:00:00.000Z",
+    );
+
+    let db_path = e._dir.path().join("mu3.db");
+    let worker = std::thread::spawn(move || {
+        let conn = open_db(&db_path).unwrap();
+        reconcile_effect(&conn, "race").unwrap()
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !entered.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(entered.exists());
+    let manual = resolve_effect_manual(&e.conn, "race", false, "provider confirmed").unwrap();
+    fs::write(resume, []).unwrap();
+    let observed = worker.join().unwrap();
+    assert_eq!(observed.status, manual.status);
+    assert_eq!(observed.result, manual.result);
+    assert_eq!(
+        effect_status(&e.conn, "race").1["reason"],
+        "provider confirmed"
+    );
 }

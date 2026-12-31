@@ -1,3 +1,8 @@
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
+use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -19,11 +24,91 @@ pub enum ReceiptBegin {
     PendingUnknown { effect_id: String },
 }
 
+/// Holds a request ID through its receipt lookup, mutation, and final write. The OS
+/// drops the lock on process exit, so abandoned pending receipts can still be retried.
+pub struct ReceiptClaim {
+    path: PathBuf,
+    _file: File,
+}
+
+impl Drop for ReceiptClaim {
+    fn drop(&mut self) {
+        // Unlink while still locked. An opener of the old inode must check its identity.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub fn receipt_claim(
+    conn: &Connection,
+    request_id: &str,
+    verb: &str,
+    params_hash: &str,
+) -> Result<Option<ReceiptClaim>> {
+    if request_id.trim().is_empty() {
+        return Err(Mu3Error::InvalidInput(
+            "request id must not be empty".into(),
+        ));
+    }
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else {
+        // A private, in-memory database has no contenders.
+        return Ok(None);
+    };
+    let mut dir = Path::new(path).canonicalize()?.into_os_string();
+    dir.push(".request-locks");
+    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    let path = Path::new(&dir).join(sha256_hex(request_id.as_bytes()));
+    loop {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                let mismatched: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM request_receipts
+                     WHERE request_id = ?1 AND (verb != ?2 OR params_hash != ?3))",
+                    params![request_id, verb, params_hash],
+                    |r| r.get(0),
+                )?;
+                return Err(if mismatched {
+                    refuse(
+                        "REQUEST_ID_PARAMS_MISMATCH",
+                        format!("request id '{request_id}' was already used with a different verb or parameters"),
+                        json!({ "request_id": request_id, "verb": verb }),
+                    )
+                } else {
+                    refuse(
+                        "REQUEST_ID_IN_PROGRESS",
+                        format!("request id '{request_id}' is already running"),
+                        json!({ "request_id": request_id }),
+                    )
+                });
+            }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let opened = file.metadata()?;
+        match fs::metadata(&path) {
+            Ok(named) if (opened.dev(), opened.ino()) == (named.dev(), named.ino()) => {
+                return Ok(Some(ReceiptClaim { path, _file: file }));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// Stable hash over a canonical (key-sorted) JSON rendering of `params`.
 pub fn receipt_params_hash(params: &Value) -> String {
     sha256_hex(params.to_string().as_bytes())
 }
 
+/// Inspect or initialize a receipt while holding its claim.
 pub fn receipt_begin(
     conn: &Connection,
     request_id: &str,
@@ -79,9 +164,8 @@ pub fn receipt_begin(
             response_json: response.map(|s| parse_json(&s)).unwrap_or(Value::Null),
         },
         Some((_, _, effect_id, _, _, _)) => {
-            // Pending receipt: a previous attempt crashed mid-flight. The plugin effect (if
-            // any) was attached to the receipt *before* its child was spawned, so an
-            // unattached receipt provably never reached a plugin: no cross-request guessing.
+            // The receipt claim rules out a live owner. An attached effect can be
+            // reconciled. The plugin never starts before its effect is attached.
             let suspect: Option<String> = match effect_id {
                 Some(eid) => {
                     let st: Option<String> = tx

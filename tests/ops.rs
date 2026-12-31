@@ -2292,7 +2292,7 @@ fn host_crud_lifecycle() {
 fn workspace_crud_lifecycle() {
     let (_d, c) = setup();
     insert_plugin(&c, "p");
-    let host = host_upsert_pending(&c, "box", "p", Some("r"), None, &json!({})).unwrap();
+    let host = host_register(&c, "box", "p", "r", None).unwrap();
     let w = workspace_upsert_pending(
         &c,
         "w",

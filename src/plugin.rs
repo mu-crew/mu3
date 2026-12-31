@@ -24,12 +24,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::error::{Mu3Error, Result};
-use crate::model::{now_utc, sha256_hex, EffectRecord, EffectStatus, PluginRecord};
+use crate::model::{now_utc, sha256_hex, EffectRecord, EffectStatus, HostState, PluginRecord};
 
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -646,7 +646,8 @@ pub fn list_plugins(conn: &Connection) -> Result<Vec<PluginRecord>> {
     Ok(out)
 }
 
-fn digest_changed(name: &str, path: &Path, stored: &str, actual: &str) -> Mu3Error {
+fn digest_changed(rec: &PluginRecord, path: &Path, actual: &str) -> Mu3Error {
+    let name = rec.name.as_str();
     Mu3Error::GuardRefused {
         code: "PLUGIN_DIGEST_CHANGED",
         message: format!(
@@ -656,19 +657,13 @@ fn digest_changed(name: &str, path: &Path, stored: &str, actual: &str) -> Mu3Err
         details: json!({
             "plugin": name,
             "path": path.display().to_string(),
-            "expected_sha256": stored,
+            "expected_sha256": rec.digest_sha256,
             "actual_sha256": actual,
         }),
         next: vec![crate::envelope::NextHint::new(
-            [
-                "mu3",
-                "plugin",
-                "add",
-                name,
-                "--update",
-                "--",
-                &path.display().to_string(),
-            ],
+            ["mu3", "plugin", "add", name, "--update", "--"]
+                .into_iter()
+                .chain(rec.argv.iter().map(String::as_str)),
             "Review the new binary, then re-register it explicitly with --update",
         )],
     }
@@ -679,12 +674,7 @@ fn prepare(conn: &Connection, name: &str) -> Result<(PluginRecord, Prepared)> {
     let rec = get_plugin(conn, name)?;
     let (canonical, digest) = verify_plugin_executable(Path::new(&rec.resolved_path))?;
     if digest != rec.digest_sha256 {
-        return Err(digest_changed(
-            name,
-            &canonical,
-            &rec.digest_sha256,
-            &digest,
-        ));
+        return Err(digest_changed(&rec, &canonical, &digest));
     }
     let args = rec.argv.iter().skip(1).cloned().collect();
     let prep = Prepared {
@@ -786,12 +776,7 @@ pub fn register_plugin(
     if let Some(existing) = find_plugin(conn, name)? {
         if !update {
             if existing.digest_sha256 != digest {
-                return Err(digest_changed(
-                    name,
-                    &canonical,
-                    &existing.digest_sha256,
-                    &digest,
-                ));
+                return Err(digest_changed(&existing, &canonical, &digest));
             }
             return Err(Mu3Error::GuardRefused {
                 code: "PLUGIN_EXISTS",
@@ -1066,6 +1051,51 @@ pub fn call_mutating_rpc_with(
     timeout_secs: Option<u64>,
     before_spawn: Option<BeforeSpawn<'_>>,
 ) -> Result<(String, Value)> {
+    let pending = begin_mutating_rpc(
+        conn,
+        plugin_name,
+        method,
+        workstream_id,
+        subject_kind,
+        subject_id,
+        params,
+        timeout_secs,
+    )?;
+    if let Some(cb) = before_spawn {
+        if let Err(e) = cb(pending.effect_id()) {
+            set_effect_status(
+                conn,
+                pending.effect_id(),
+                EffectStatus::NotApplied,
+                &json!({ "error": e.code(), "message": e.to_string(), "stage": "before_spawn" }),
+            )?;
+            return Err(e);
+        }
+    }
+    pending.run(conn)
+}
+
+/// A durable effect whose plugin has not been spawned yet. Callers may stage it inside the
+/// transaction that checks and reserves its subject, then run it after committing.
+pub struct PendingRpc {
+    prep: Prepared,
+    method: String,
+    params: Value,
+    effect_id: String,
+    timeout: Duration,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn begin_mutating_rpc(
+    conn: &Connection,
+    plugin_name: &str,
+    method: &str,
+    workstream_id: Option<i64>,
+    subject_kind: Option<&str>,
+    subject_id: Option<&str>,
+    params: Value,
+    timeout_secs: Option<u64>,
+) -> Result<PendingRpc> {
     if !MUTATING_METHODS.contains(&method) {
         return Err(Mu3Error::InvalidInput(format!(
             "'{method}' is not a mutating plugin method"
@@ -1111,59 +1141,224 @@ pub fn call_mutating_rpc_with(
         ],
     )?;
 
-    if let Some(cb) = before_spawn {
-        if let Err(e) = cb(&effect_id) {
-            set_effect_status(
-                conn,
-                &effect_id,
-                EffectStatus::NotApplied,
-                &json!({ "error": e.code(), "message": e.to_string(), "stage": "before_spawn" }),
-            )?;
-            return Err(e);
-        }
+    Ok(PendingRpc {
+        prep,
+        method: method.to_owned(),
+        params: params_value,
+        effect_id,
+        timeout,
+    })
+}
+
+impl PendingRpc {
+    pub fn effect_id(&self) -> &str {
+        &self.effect_id
     }
 
-    match spawn_call(&prep, method, &params_value, timeout) {
-        Ok(result) => {
-            set_effect_status(conn, &effect_id, EffectStatus::Applied, &result)?;
-            Ok((effect_id, result))
-        }
-        Err(RpcFailure::Transport {
-            kind,
-            message,
-            stderr,
-        }) => {
-            set_effect_status(
-                conn,
-                &effect_id,
-                EffectStatus::Unknown,
-                &json!({ "failure": kind, "message": message, "stderr": stderr }),
-            )?;
-            Err(Mu3Error::EffectOutcomeUnknown {
+    pub fn run(self, conn: &Connection) -> Result<(String, Value)> {
+        let Self {
+            prep,
+            method,
+            params,
+            effect_id,
+            timeout,
+        } = self;
+        let effect = get_effect(conn, &effect_id)?;
+        if effect.status != EffectStatus::Pending || effect.deadline_at < now_utc() {
+            return Err(Mu3Error::EffectOutcomeUnknown {
                 effect_id,
-                plugin: plugin_name.to_string(),
-                method: method.to_string(),
-                message,
-            })
+                plugin: prep.name,
+                method,
+                message: "effect is no longer pending within its spawn deadline".into(),
+            });
         }
-        Err(other) => {
-            let err = other.into_error(plugin_name, method);
-            set_effect_status(
-                conn,
-                &effect_id,
-                EffectStatus::NotApplied,
-                &json!({ "error": err.code(), "message": err.to_string() }),
-            )?;
-            Err(err)
+        let (status, result, error) = match spawn_call(&prep, &method, &params, timeout) {
+            Ok(result) => {
+                if let Some(requirement) = invalid_mutation_result(&method, &result) {
+                    let err = Mu3Error::Plugin {
+                        code: "PLUGIN_BAD_RESPONSE",
+                        message: format!("{method} must return {requirement}"),
+                        details: json!({ "plugin": prep.name, "result": result, "effect_id": effect_id }),
+                        next: vec![crate::envelope::NextHint::new(
+                            ["mu3", "plugin", "reconcile", &effect_id],
+                            "Reconcile the effect",
+                        )],
+                    };
+                    (EffectStatus::Unknown, result, Some(err))
+                } else {
+                    (EffectStatus::Applied, result, None)
+                }
+            }
+            Err(RpcFailure::Transport {
+                kind,
+                message,
+                stderr,
+            }) => {
+                let result = json!({ "failure": kind, "message": message, "stderr": stderr });
+                let err = Mu3Error::EffectOutcomeUnknown {
+                    effect_id: effect_id.clone(),
+                    plugin: prep.name,
+                    method,
+                    message,
+                };
+                (EffectStatus::Unknown, result, Some(err))
+            }
+            Err(other) => {
+                let err = other.into_error(&prep.name, &method);
+                let result = json!({ "error": err.code(), "message": err.to_string() });
+                (EffectStatus::NotApplied, result, Some(err))
+            }
+        };
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let effect = get_effect(&tx, &effect_id)?;
+        if !matches!(effect.status, EffectStatus::Pending | EffectStatus::Unknown) {
+            return Err(Mu3Error::GuardRefused {
+                code: "EFFECT_ALREADY_RESOLVED",
+                message: format!("effect '{effect_id}' was resolved while the plugin was running"),
+                details: json!({ "effect_id": effect_id, "status": effect.status }),
+                next: vec![],
+            });
+        }
+        settle_effect(&tx, &effect, status, &result)?;
+        tx.commit()?;
+        match error {
+            Some(err) => Err(err),
+            None => Ok((effect_id, result)),
         }
     }
 }
 
+fn acquire_ref(result: &Value) -> Option<&str> {
+    result
+        .get("host_ref")
+        .and_then(Value::as_str)
+        .filter(|r| !r.trim().is_empty())
+}
+
+fn mutation_ack(method: &str) -> Option<&'static str> {
+    match method {
+        "host.release" => Some("released"),
+        "workspace.remove" => Some("removed"),
+        _ => None,
+    }
+}
+
+fn invalid_mutation_result(method: &str, result: &Value) -> Option<String> {
+    if method == "host.acquire" && acquire_ref(result).is_none() {
+        return Some("a non-empty host_ref".into());
+    }
+    mutation_ack(method)
+        .filter(|field| result.get(field) != Some(&Value::Bool(true)))
+        .map(|field| format!("{field}: true"))
+}
+
+/// Recover an acquire settled by an older caller that had not yet updated the host.
+pub fn repair_settled_acquire(conn: &Connection, effect: &EffectRecord) -> Result<Option<String>> {
+    if effect.method != "host.acquire" {
+        return Ok(None);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let repaired = update_acquired_host(&tx, effect, effect.status, &effect.result)?;
+    tx.commit()?;
+    Ok(repaired)
+}
+
+fn update_acquired_host(
+    tx: &Transaction<'_>,
+    effect: &EffectRecord,
+    status: EffectStatus,
+    result: &Value,
+) -> Result<Option<String>> {
+    let Some(name) = effect.subject_id.as_deref() else {
+        return Ok(None);
+    };
+    let (state, reason) = match status {
+        EffectStatus::Applied if acquire_ref(result).is_some() => (HostState::Ready, ""),
+        EffectStatus::NotApplied => (HostState::Released, " (acquire did not happen)"),
+        EffectStatus::Unknown => (HostState::Unknown, ""),
+        _ => return Ok(None),
+    };
+    let reference = acquire_ref(result).filter(|_| status == EffectStatus::Applied);
+    let meta = result
+        .get("meta")
+        .filter(|_| reference.is_some())
+        .map(serde_json::to_string)
+        .transpose()?;
+    let n = tx.execute(
+        "UPDATE hosts SET state = ?3, host_ref = COALESCE(?4, host_ref),
+                          meta_json = COALESCE(?5, meta_json), updated_at = ?6
+         WHERE name = ?1 AND plugin_name = ?2 AND host_ref = ''
+           AND state IN ('pending','unknown') AND state != ?3
+           AND ?7 = (SELECT effect_id FROM effects WHERE subject_kind = 'host' AND subject_id = ?1
+                     ORDER BY rowid DESC LIMIT 1)",
+        params![
+            name,
+            effect.plugin_name,
+            state.as_str(),
+            reference,
+            meta,
+            now_utc(),
+            effect.effect_id
+        ],
+    )?;
+    Ok((n != 0).then(|| format!("host '{name}' -> {state}{reason}")))
+}
+
+/// Settling a release consumes its reservation on the host. The host state and
+/// effect status must become visible together so a run cannot reserve between them.
+/// Only an unresolved effect can reach this function.
+fn settle_effect(
+    tx: &Transaction<'_>,
+    effect: &EffectRecord,
+    status: EffectStatus,
+    result: &Value,
+) -> Result<Option<String>> {
+    let mut repaired = None;
+    if effect.method == "host.acquire" && effect.subject_kind.as_deref() == Some("host") {
+        repaired = update_acquired_host(tx, effect, status, result)?;
+    }
+    if status == EffectStatus::Applied
+        && effect.method == "host.release"
+        && effect.subject_kind.as_deref() == Some("host")
+    {
+        if let (Some(name), Some(host_ref)) = (
+            effect.subject_id.as_deref(),
+            effect.params.get("host_ref").and_then(Value::as_str),
+        ) {
+            let changed = tx.execute(
+                "UPDATE hosts SET state = 'released', updated_at = ?4
+                 WHERE name = ?1 AND plugin_name = ?2 AND host_ref = ?3 AND state != 'released'",
+                params![name, effect.plugin_name, host_ref, now_utc()],
+            )?;
+            if changed != 0 {
+                repaired = Some(format!("host '{name}' -> released"));
+            }
+        }
+    }
+    set_effect_status(tx, &effect.effect_id, status, result)?;
+    Ok(repaired)
+}
+
+pub struct EffectSettlement {
+    pub effect: EffectRecord,
+    pub repaired: Option<String>,
+}
+
 /// Ask the plugin what happened to an effect and record its answer.
 pub fn reconcile_effect(conn: &Connection, effect_id: &str) -> Result<EffectRecord> {
+    Ok(reconcile_effect_with_repair(conn, effect_id)?.effect)
+}
+
+pub fn reconcile_effect_with_repair(
+    conn: &Connection,
+    effect_id: &str,
+) -> Result<EffectSettlement> {
     let effect = get_effect(conn, effect_id)?;
     if !matches!(effect.status, EffectStatus::Pending | EffectStatus::Unknown) {
-        return Ok(effect);
+        return Ok(EffectSettlement {
+            effect,
+            repaired: None,
+        });
     }
     if effect.status == EffectStatus::Pending && effect.deadline_at >= now_utc() {
         return Err(Mu3Error::GuardRefused {
@@ -1182,7 +1377,17 @@ pub fn reconcile_effect(conn: &Connection, effect_id: &str) -> Result<EffectReco
         "effect.reconcile",
         json!({ "effect_id": effect_id }),
         None,
-    )?;
+    );
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let effect = get_effect(&tx, effect_id)?;
+    if !matches!(effect.status, EffectStatus::Pending | EffectStatus::Unknown) {
+        tx.commit()?;
+        return Ok(EffectSettlement {
+            effect,
+            repaired: None,
+        });
+    }
+    let reply = reply?;
     let state = reply.get("state").and_then(Value::as_str).unwrap_or("");
     let status = match state {
         "applied" => EffectStatus::Applied,
@@ -1202,8 +1407,32 @@ pub fn reconcile_effect(conn: &Connection, effect_id: &str) -> Result<EffectReco
         None if status == EffectStatus::Unknown => effect.result.clone(),
         None => json!({}),
     };
-    set_effect_status(conn, effect_id, status, &result)?;
-    get_effect(conn, effect_id)
+    if status == EffectStatus::Applied {
+        let valid = if effect.method == "host.acquire" {
+            acquire_ref(&result).is_some()
+        } else {
+            // The result is optional in reconcile, but an explicit negative
+            // acknowledgement contradicts an "applied" state.
+            mutation_ack(&effect.method)
+                .and_then(|field| result.get(field))
+                .is_none_or(|ack| ack == &Value::Bool(true))
+        };
+        if !valid {
+            return Err(Mu3Error::Plugin {
+                code: "PLUGIN_BAD_RESPONSE",
+                message: format!(
+                    "effect.reconcile returned an invalid applied result for {}",
+                    effect.method
+                ),
+                details: json!({ "effect_id": effect_id, "result": result }),
+                next: vec![],
+            });
+        }
+    }
+    let repaired = settle_effect(&tx, &effect, status, &result)?;
+    let effect = get_effect(&tx, effect_id)?;
+    tx.commit()?;
+    Ok(EffectSettlement { effect, repaired })
 }
 
 /// Manual escape hatch for a permanently-unknown effect.
@@ -1213,12 +1442,23 @@ pub fn resolve_effect_manual(
     applied: bool,
     reason: &str,
 ) -> Result<EffectRecord> {
+    Ok(resolve_effect_manual_with_repair(conn, effect_id, applied, reason, None)?.effect)
+}
+
+pub fn resolve_effect_manual_with_repair(
+    conn: &Connection,
+    effect_id: &str,
+    applied: bool,
+    reason: &str,
+    host_ref: Option<&str>,
+) -> Result<EffectSettlement> {
     if reason.trim().is_empty() {
         return Err(Mu3Error::InvalidInput(
             "effect resolve requires a non-empty --reason".into(),
         ));
     }
-    let effect = get_effect(conn, effect_id)?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let effect = get_effect(&tx, effect_id)?;
     if effect.status != EffectStatus::Unknown {
         return Err(Mu3Error::GuardRefused {
             code: "EFFECT_NOT_UNKNOWN",
@@ -1235,15 +1475,51 @@ pub fn resolve_effect_manual(
     } else {
         EffectStatus::NotApplied
     };
-    let result = json!({
+    let mut result = json!({
         "manual": true,
         "reason": reason,
         "resolved_at": now_utc(),
         "previous": effect.result,
     });
-    set_effect_status(conn, effect_id, status, &result)?;
+    let applied_acquire = applied
+        && effect.method == "host.acquire"
+        && effect.subject_kind.as_deref() == Some("host");
+    if host_ref.is_some() && !applied_acquire {
+        return Err(Mu3Error::InvalidInput(
+            "--host-ref applies only to an applied host.acquire effect".into(),
+        ));
+    }
+    if applied_acquire {
+        let reference = host_ref
+            .or_else(|| acquire_ref(&effect.result))
+            .filter(|r| !r.trim().is_empty())
+            .ok_or_else(|| Mu3Error::GuardRefused {
+                code: "HOST_REF_REQUIRED",
+                message: "resolving an applied host.acquire requires its actual --host-ref".into(),
+                details: json!({ "effect_id": effect_id }),
+                next: vec![crate::envelope::NextHint::new(
+                    [
+                        "mu3",
+                        "effect",
+                        "resolve",
+                        effect_id,
+                        "--applied",
+                        "--host-ref",
+                        "<ref>",
+                        "--reason",
+                        reason,
+                    ],
+                    "Record the actual host reference",
+                )],
+            })?;
+        result["host_ref"] = json!(reference);
+        if let Some(meta) = effect.result.get("meta") {
+            result["meta"] = meta.clone();
+        }
+    }
+    let repaired = settle_effect(&tx, &effect, status, &result)?;
     if let Some(ws) = effect.workstream_id {
-        conn.execute(
+        tx.execute(
             "INSERT INTO events (workstream_id, kind, actor, body, meta_json, created_at)
              VALUES (?1, 'mutation', 'agent', ?2, ?3, ?4)",
             params![
@@ -1258,7 +1534,9 @@ pub fn resolve_effect_manual(
             ],
         )?;
     }
-    get_effect(conn, effect_id)
+    let effect = get_effect(&tx, effect_id)?;
+    tx.commit()?;
+    Ok(EffectSettlement { effect, repaired })
 }
 
 // ---------------------------------------------------------------------------

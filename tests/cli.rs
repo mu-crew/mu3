@@ -3246,3 +3246,414 @@ fn audit_regressions_wt_reobserve_land_stats_and_doctor() {
         .unwrap();
     assert_eq!(repos_chk["ok"], true, "{}", doc.raw);
 }
+
+fn add_test_host(e: &Env, name: &str) {
+    ok(
+        e,
+        &[
+            "host",
+            "add",
+            name,
+            "--plugin",
+            "fake",
+            "--host-ref",
+            "profile",
+        ],
+    );
+}
+
+fn prepare_test_workspace(e: &Env, base: &str, host: Option<&str>) -> String {
+    let mut args = vec![
+        "workspace",
+        "prepare",
+        "--ws",
+        "w",
+        "--base-sha",
+        base,
+        "--plugin",
+        "fake",
+        "--repo",
+        "remote/repo",
+    ];
+    if let Some(host) = host {
+        args.extend(["--host", host]);
+    }
+    str_of(&ok(e, &args).data()["workspace"]["id"])
+}
+
+#[test]
+fn release_does_not_repair_reacquired_host_with_same_ref() {
+    let e = env();
+    let plug = write_plugin(&e, "fake", GOOD_ARMS);
+    ok(&e, &["plugin", "add", "fake", "--", s(&plug)]);
+    add_test_host(&e, "h");
+    let effect = str_of(&ok(&e, &["host", "release", "h"]).data()["effect_id"]);
+    add_test_host(&e, "h");
+
+    let r = ok(&e, &["plugin", "reconcile", &effect]);
+    assert!(r.data()["repaired"].is_null(), "{}", r.raw);
+    assert_eq!(
+        ok(&e, &["host", "list"]).data()["hosts"][0]["state"],
+        "ready"
+    );
+}
+
+#[test]
+fn manual_applied_acquire_can_supply_actual_host_ref() {
+    let e = env();
+    let plug = write_plugin(&e, "fake", FLAKY_ARMS);
+    ok(&e, &["plugin", "add", "fake", "--", s(&plug)]);
+    let r = refused(
+        &e,
+        &["host", "acquire", "h", "--plugin", "fake"],
+        1,
+        "EFFECT_OUTCOME_UNKNOWN",
+    );
+    let effect = str_of(&r.json["error"]["details"]["effect_id"]);
+
+    refused(
+        &e,
+        &[
+            "effect",
+            "resolve",
+            &effect,
+            "--applied",
+            "--reason",
+            "verified",
+        ],
+        2,
+        "HOST_REF_REQUIRED",
+    );
+    let r = ok(
+        &e,
+        &[
+            "effect",
+            "resolve",
+            &effect,
+            "--applied",
+            "--host-ref",
+            "real-profile",
+            "--reason",
+            "verified",
+        ],
+    );
+    assert_eq!(r.data()["repaired"], "host 'h' -> ready");
+    let hosts = ok(&e, &["host", "list"]);
+    assert_eq!(hosts.data()["hosts"][0]["state"], "ready");
+    assert_eq!(hosts.data()["hosts"][0]["host_ref"], "real-profile");
+}
+
+#[test]
+fn host_add_recovers_a_legacy_manual_acquire_without_a_reference() {
+    let e = env();
+    let plug = write_plugin(&e, "fake", FLAKY_ARMS);
+    ok(&e, &["plugin", "add", "fake", "--", s(&plug)]);
+    let r = refused(
+        &e,
+        &["host", "acquire", "h", "--plugin", "fake"],
+        1,
+        "EFFECT_OUTCOME_UNKNOWN",
+    );
+    let effect = str_of(&r.json["error"]["details"]["effect_id"]);
+    let db = rusqlite::Connection::open(&e.db).unwrap();
+    db.execute(
+        "UPDATE effects SET status = 'applied', result_json = ?2 WHERE effect_id = ?1",
+        [
+            &effect,
+            &serde_json::json!({"manual": true, "reason": "legacy confirmation"}).to_string(),
+        ],
+    )
+    .unwrap();
+
+    add_test_host(&e, "h");
+    let hosts = ok(&e, &["host", "list"]);
+    assert_eq!(hosts.data()["hosts"][0]["state"], "ready");
+    assert_eq!(hosts.data()["hosts"][0]["host_ref"], "profile");
+    let effect = ok(&e, &["plugin", "reconcile", &effect]);
+    assert_eq!(
+        effect.data()["effect"]["result"]["reason"],
+        "legacy confirmation"
+    );
+}
+
+#[test]
+fn status_rpc_cannot_overwrite_drain() {
+    let e = env();
+    let arms = GOOD_ARMS.replace(
+        r#"host.status"'*)"#,
+        r#"host.status"'*)
+    "$1" --db "$2" host drain h >/dev/null || exit 3"#,
+    );
+    let plug = write_plugin(&e, "fake", &arms);
+    ok(
+        &e,
+        &[
+            "plugin",
+            "add",
+            "fake",
+            "--",
+            s(&plug),
+            env!("CARGO_BIN_EXE_mu3"),
+            s(&e.db),
+        ],
+    );
+    add_test_host(&e, "h");
+    let db = rusqlite::Connection::open(&e.db).unwrap();
+    db.execute("UPDATE hosts SET state = 'degraded' WHERE name = 'h'", [])
+        .unwrap();
+
+    let r = ok(&e, &["host", "check", "h"]);
+    assert_eq!(r.data()["status"]["state"], "ready");
+    assert_eq!(r.data()["host"]["state"], "draining");
+    assert_eq!(
+        ok(&e, &["host", "list"]).data()["hosts"][0]["state"],
+        "draining"
+    );
+}
+
+#[test]
+fn release_blocks_new_reservation_during_rpc() {
+    let e = env();
+    let arms = GOOD_ARMS.replace(
+        r#"host.release"'*)"#,
+        r#"host.release"'*)
+    "$1" --db "$2" run reserve --ws w --host h > "$3""#,
+    );
+    let plug = write_plugin(&e, "fake", &arms);
+    let reply = e.root.join("reserve-result");
+    ok(
+        &e,
+        &[
+            "plugin",
+            "add",
+            "fake",
+            "--",
+            s(&plug),
+            env!("CARGO_BIN_EXE_mu3"),
+            s(&e.db),
+            s(&reply),
+        ],
+    );
+    ok(&e, &["ws", "init", "w"]);
+    add_test_host(&e, "h");
+    let r = ok(&e, &["host", "release", "h"]);
+    assert_eq!(r.data()["host"]["state"], "released");
+    let reserve: Value = serde_json::from_slice(&fs::read(reply).unwrap()).unwrap();
+    assert_eq!(reserve["error"]["code"], "HOST_NOT_READY", "{reserve}");
+    assert_eq!(ok(&e, &["run", "list", "--ws", "w"]).data()["count"], 0);
+}
+
+#[test]
+fn false_removal_replies_do_not_mark_subjects_removed() {
+    let e = env();
+    let arms = GOOD_ARMS
+        .replace(r#""released":true"#, r#""released":false"#)
+        .replace(r#""removed":true"#, r#""removed":false"#);
+    let plug = write_plugin(&e, "fake", &arms);
+    ok(&e, &["plugin", "add", "fake", "--", s(&plug)]);
+    ok(&e, &["ws", "init", "w"]);
+    add_test_host(&e, "h");
+    let workspace = prepare_test_workspace(&e, &"a".repeat(40), None);
+    let results = [
+        run_bin(&e, &["host", "release", "h"]),
+        run_bin(&e, &["workspace", "remove", &workspace]),
+    ];
+    for result in &results {
+        assert_eq!(result.err_code(), "PLUGIN_BAD_RESPONSE", "{}", result.raw);
+        let effect = str_of(&result.json["error"]["details"]["effect_id"]);
+        let sql = format!("SELECT status FROM effects WHERE effect_id = '{effect}'");
+        assert_eq!(
+            ok(&e, &["sql", &sql]).data()["rows"][0]["status"],
+            "unknown"
+        );
+    }
+    assert_ne!(
+        ok(&e, &["host", "list"]).data()["hosts"][0]["state"],
+        "released"
+    );
+    assert_eq!(
+        ok(&e, &["workspace", "list", "--ws", "w"]).data()["workspaces"][0]["state"],
+        "active"
+    );
+}
+
+#[test]
+fn run_reserve_checks_host_from_workspace() {
+    let e = env();
+    let plug = write_plugin(&e, "fake", GOOD_ARMS);
+    ok(&e, &["plugin", "add", "fake", "--", s(&plug)]);
+    ok(&e, &["ws", "init", "w"]);
+    add_test_host(&e, "h");
+    let workspace = prepare_test_workspace(&e, &"a".repeat(40), Some("h"));
+    let args = ["run", "reserve", "--ws", "w", "--workspace-id", &workspace];
+    ok(&e, &args);
+    ok(&e, &["host", "drain", "h"]);
+    refused(&e, &args, 2, "HOST_NOT_READY");
+}
+
+#[test]
+fn run_reobserve_uses_local_repo_for_plugin_workspace() {
+    let e = env();
+    let repo = init_repo(&e);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let first = commit_file(&repo, "first", "first");
+    let head = commit_file(&repo, "second", "second");
+    let remote = e.root.join("remote-repo");
+    git(&e.root, &["clone", s(&repo), s(&remote)]);
+    let remote_head = commit_file(&remote, "remote", "remote");
+    let observed = e.root.join("observed-head");
+    fs::write(&observed, &first).unwrap();
+    let arms = GOOD_ARMS
+        .replace(
+            r#""head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa""#,
+            r#""head_sha":"%s""#,
+        )
+        .replace(
+            r#""untracked_count":0}}\n' "$id" ;;"#,
+            r#""untracked_count":0}}\n' "$id" "$(cat "$1")" ;;"#,
+        );
+    let arms = format!(
+        r#"{arms}
+  *'"method":"link.fetch"'*)
+    rev=$(printf '%s' "$line" | sed -n 's/.*"rev":"\([^"]*\)".*/\1/p')
+    target=$(printf '%s' "$line" | sed -n 's/.*"target_ref":"\([^"]*\)".*/\1/p')
+    git -C "$2" fetch "$3" "$rev:$target" >&2 || exit 3
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"fetched_sha":"%s"}}}}\n' "$id" "$rev" ;;"#
+    );
+    let plug = write_plugin(&e, "fake", &arms);
+    ok(
+        &e,
+        &[
+            "plugin",
+            "add",
+            "fake",
+            "--",
+            s(&plug),
+            s(&observed),
+            s(&repo),
+            s(&remote),
+        ],
+    );
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    add_test_host(&e, "h");
+    let workspace = prepare_test_workspace(&e, &base, Some("h"));
+    let r = ok(
+        &e,
+        &[
+            "run",
+            "reserve",
+            "--ws",
+            "w",
+            "--placement",
+            "remote-workspace",
+            "--workspace-id",
+            &workspace,
+        ],
+    );
+    let run = str_of(&r.data()["run"]["id"]);
+    ok(&e, &["run", "settle", &run, "--status", "done"]);
+    fs::write(&observed, &head).unwrap();
+
+    let r = ok(&e, &["run", "reobserve", &run]);
+    assert_eq!(r.data()["previous_head_sha"], first);
+    assert_eq!(r.data()["run"]["head_sha"], head);
+    assert_eq!(r.data()["changed"], true);
+
+    assert!(!mu3::git::commit_exists(&repo, &remote_head).unwrap());
+    fs::write(observed, &remote_head).unwrap();
+    let r = ok(&e, &["run", "reobserve", &run]);
+    assert_eq!(r.data()["previous_head_sha"], head);
+    assert_eq!(r.data()["run"]["head_sha"], remote_head);
+    assert_eq!(
+        git(&repo, &["rev-parse", &format!("refs/mu3/{run}")]),
+        remote_head
+    );
+}
+
+#[test]
+fn guide_renders_effect_resolve_as_required_choice() {
+    let e = env();
+    let r = ok(&e, &["guide"]);
+    let usage = r.data()["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["command"] == "effect resolve")
+        .unwrap()["usage"]
+        .as_str()
+        .unwrap();
+    assert!(usage.contains("<--applied|--not-applied>"), "{usage}");
+}
+
+#[test]
+fn concurrent_workspace_prepare_claims_request_id_once() {
+    let e = env();
+    let arms = GOOD_ARMS.replace(
+        r#"workspace.prepare"'*)"#,
+        r#"workspace.prepare"'*)
+    "$1" --db "$2" --request-id shared workspace prepare --ws w --base-sha "$3" --plugin fake --repo remote/repo > "$4""#,
+    );
+    let plug = write_plugin(&e, "fake", &arms);
+    let reply = e.root.join("duplicate-result");
+    let base = "a".repeat(40);
+    ok(
+        &e,
+        &[
+            "plugin",
+            "add",
+            "fake",
+            "--",
+            s(&plug),
+            env!("CARGO_BIN_EXE_mu3"),
+            s(&e.db),
+            &base,
+            s(&reply),
+        ],
+    );
+    ok(&e, &["ws", "init", "w"]);
+    let args = [
+        "--request-id",
+        "shared",
+        "workspace",
+        "prepare",
+        "--ws",
+        "w",
+        "--base-sha",
+        &base,
+        "--plugin",
+        "fake",
+        "--repo",
+        "remote/repo",
+    ];
+    // Hold the request before even creating its receipt, then try it through the CLI.
+    let conn = mu3::db::open_db(&e.db).unwrap();
+    let claim = mu3::ops::receipt_claim(&conn, "shared", "workspace prepare", "unused")
+        .unwrap()
+        .unwrap();
+    refused(&e, &args, 2, "REQUEST_ID_IN_PROGRESS");
+    assert_eq!(
+        ok(&e, &["workspace", "list", "--ws", "w"]).data()["count"],
+        0
+    );
+    drop(claim);
+
+    let first = ok(&e, &args);
+    let duplicate: Value = serde_json::from_slice(&fs::read(reply).unwrap()).unwrap();
+    assert_eq!(
+        duplicate["error"]["code"], "REQUEST_ID_IN_PROGRESS",
+        "{duplicate}"
+    );
+    assert_eq!(ok(&e, &args).json, first.json);
+    assert_eq!(
+        ok(&e, &["workspace", "list", "--ws", "w"]).data()["count"],
+        1
+    );
+    let r = ok(
+        &e,
+        &[
+            "sql",
+            "SELECT COUNT(*) AS n FROM effects WHERE method = 'workspace.prepare'",
+        ],
+    );
+    assert_eq!(r.data()["rows"][0]["n"], 1);
+}

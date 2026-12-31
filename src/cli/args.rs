@@ -623,6 +623,10 @@ pub(crate) struct EffectResolveArgs {
     pub(crate) applied: bool,
     #[arg(long)]
     pub(crate) not_applied: bool,
+    /// Actual reference for an applied host.acquire when the plugin did not return it
+    #[arg(long, requires = "applied")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) host_ref: Option<String>,
     #[arg(long)]
     pub(crate) reason: String,
 }

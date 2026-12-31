@@ -73,20 +73,10 @@ pub(crate) fn repair_subject(conn: &Connection, eff: &EffectRecord) -> Result<Op
         EffectStatus::NotApplied => false,
         _ => return Ok(None),
     };
+    if eff.subject_kind.as_deref() == Some("host") {
+        return plugin::repair_settled_acquire(conn, eff);
+    }
     let waiting = match eff.subject_kind.as_deref() {
-        Some("host") => match ops::host_get(conn, sid) {
-            Ok(h) => match eff.method.as_str() {
-                "host.acquire" => matches!(h.state, HostState::Pending | HostState::Unknown),
-                "host.release" => {
-                    h.state != HostState::Released
-                        && eff.params.get("host_ref").and_then(Value::as_str)
-                            == Some(h.host_ref.as_str())
-                }
-                _ => matches!(h.state, HostState::Pending | HostState::Unknown),
-            },
-            Err(Mu3Error::NotFound(_)) => false,
-            Err(e) => return Err(e),
-        },
         Some("workspace") => match ops::workspace_get(conn, sid) {
             Ok(w) => match eff.method.as_str() {
                 "workspace.prepare" => w.state == WorkspaceState::Pending,
@@ -105,29 +95,6 @@ pub(crate) fn repair_subject(conn: &Connection, eff: &EffectRecord) -> Result<Op
     }
     let r = &eff.result;
     let res: Result<Option<String>> = (|| match (eff.method.as_str(), applied) {
-        ("host.acquire", true) => match r.get("host_ref").and_then(Value::as_str) {
-            Some(hr) => {
-                ops::host_mark_state(conn, sid, HostState::Ready, Some(hr), r.get("meta"))?;
-                Ok(Some(format!("host '{sid}' -> ready")))
-            }
-            None => Ok(None),
-        },
-        ("host.acquire", false) => {
-            ops::host_mark_state(conn, sid, HostState::Released, None, None)?;
-            Ok(Some(format!(
-                "host '{sid}' -> released (acquire did not happen)"
-            )))
-        }
-        ("host.release", true) => {
-            ops::host_mark_state(conn, sid, HostState::Released, None, None)?;
-            Ok(Some(format!("host '{sid}' -> released")))
-        }
-        ("host.release", false) => {
-            ops::host_mark_state(conn, sid, HostState::Ready, None, None)?;
-            Ok(Some(format!(
-                "host '{sid}' -> ready (release did not happen)"
-            )))
-        }
         ("workspace.prepare", true) => {
             let s = |k: &str| r.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
             if s("path").is_none() {
@@ -170,10 +137,17 @@ pub(crate) fn repair_subject(conn: &Connection, eff: &EffectRecord) -> Result<Op
     }
 }
 
-pub(crate) fn effect_outcome(conn: &Connection, eff: EffectRecord) -> Result<Out> {
+fn effect_outcome(conn: &Connection, settled: plugin::EffectSettlement) -> Result<Out> {
+    let plugin::EffectSettlement {
+        effect: eff,
+        repaired,
+    } = settled;
     // Repair even when the effect was already settled earlier (a previous run may have
     // crashed between settling the effect and fixing its subject row).
-    let repaired = repair_subject(conn, &eff)?;
+    let repaired = match repaired {
+        Some(repaired) => Some(repaired),
+        None => repair_subject(conn, &eff)?,
+    };
     let next = if eff.status == EffectStatus::Unknown {
         vec![hint!(
             "Still unknown: resolve manually once you know what happened";
@@ -187,13 +161,19 @@ pub(crate) fn effect_outcome(conn: &Connection, eff: EffectRecord) -> Result<Out
 
 pub(crate) fn plugin_reconcile(ctx: &Ctx, a: &EffectIdArgs) -> Result<Out> {
     let conn = &ctx.conn;
-    let eff = plugin::reconcile_effect(conn, &a.effect_id)?;
+    let eff = plugin::reconcile_effect_with_repair(conn, &a.effect_id)?;
     effect_outcome(conn, eff)
 }
 
 pub(crate) fn effect_resolve(ctx: &Ctx, a: &EffectResolveArgs) -> Result<Out> {
     let conn = &ctx.conn;
-    let eff = plugin::resolve_effect_manual(conn, &a.effect_id, a.applied, &a.reason)?;
+    let eff = plugin::resolve_effect_manual_with_repair(
+        conn,
+        &a.effect_id,
+        a.applied,
+        &a.reason,
+        a.host_ref.as_deref(),
+    )?;
     effect_outcome(conn, eff)
 }
 
@@ -204,15 +184,7 @@ pub(crate) fn effect_resolve(ctx: &Ctx, a: &EffectResolveArgs) -> Result<Out> {
 pub(crate) fn host_add(ctx: &Ctx, a: &HostAddArgs) -> Result<Out> {
     let conn = &ctx.conn;
     require_plugin(conn, &a.plugin)?;
-    ops::host_upsert_pending(
-        conn,
-        &a.name,
-        &a.plugin,
-        Some(&a.host_ref),
-        a.repo.as_deref(),
-        &json!({}),
-    )?;
-    let h = ops::host_mark_state(conn, &a.name, HostState::Ready, Some(&a.host_ref), None)?;
+    let h = ops::host_register(conn, &a.name, &a.plugin, &a.host_ref, a.repo.as_deref())?;
     ok(
         json!({ "host": h }),
         vec![hint!("Check it is reachable"; "host", "check", &a.name)],
@@ -227,48 +199,22 @@ pub(crate) fn host_acquire(ctx: &Ctx, a: &HostAcquireArgs) -> Result<Out> {
             .map_err(|e| Mu3Error::InvalidInput(format!("--params-json is not valid JSON: {e}")))?,
         None => json!({}),
     };
-    ops::host_upsert_pending(
-        conn,
-        &a.name,
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    ops::host_upsert_pending_in(&tx, &a.name, &a.plugin, None, a.repo.as_deref(), &json!({}))?;
+    let pending = plugin::begin_mutating_rpc(
+        &tx,
         &a.plugin,
+        "host.acquire",
         None,
-        a.repo.as_deref(),
-        &json!({}),
+        Some("host"),
+        Some(&a.name),
+        json!({ "name": a.name, "params": extra }),
+        None,
     )?;
-    let p = json!({ "name": a.name, "params": extra });
-    let (effect_id, res) = match ctx.mutating(&a.plugin, "host.acquire", None, "host", &a.name, p) {
-        Ok(x) => x,
-        Err(e) => {
-            match &e {
-                Mu3Error::EffectOutcomeUnknown { .. } => {
-                    let _ = ops::host_mark_state(conn, &a.name, HostState::Unknown, None, None);
-                }
-                _ => {
-                    let _ = ops::host_mark_state(conn, &a.name, HostState::Released, None, None);
-                }
-            }
-            return Err(e);
-        }
-    };
-    let Some(host_ref) = res.get("host_ref").and_then(Value::as_str) else {
-        let _ = plugin::mark_effect_unknown(conn, &effect_id, &res);
-        let _ = ops::host_mark_state(conn, &a.name, HostState::Unknown, None, None);
-        return Err(Mu3Error::Plugin {
-            code: "PLUGIN_BAD_RESPONSE",
-            message: "host.acquire did not return host_ref".into(),
-            details: json!({ "plugin": a.plugin, "result": res, "effect_id": effect_id }),
-            next: vec![
-                hint!("Resolve the effect by hand"; "effect", "resolve", &effect_id, "--applied|--not-applied", "--reason", "<why>"),
-            ],
-        });
-    };
-    let h = ops::host_mark_state(
-        conn,
-        &a.name,
-        HostState::Ready,
-        Some(host_ref),
-        res.get("meta"),
-    )?;
+    ctx.attach(pending.effect_id())?;
+    tx.commit()?;
+    let (effect_id, _) = pending.run(conn)?;
+    let h = ops::host_get(conn, &a.name)?;
     ok(
         json!({ "host": h, "effect_id": effect_id }),
         vec![hint!("Check it is reachable"; "host", "check", &a.name)],
@@ -280,25 +226,29 @@ pub(crate) fn host_check(ctx: &Ctx, a: &HostNameArgs) -> Result<Out> {
     let h = ops::host_get(conn, &a.name)?;
     let status = plugin::host_status(conn, &h.plugin_name, &h.host_ref)?;
     let link = plugin::link_check(conn, &h.plugin_name, &h.host_ref)?;
-    let mut host = h.clone();
-    if matches!(
-        h.state,
-        HostState::Ready | HostState::Degraded | HostState::Unknown
-    ) {
-        if let Some(s) = HostState::parse(&status.state) {
-            if s != h.state
-                && matches!(
-                    s,
-                    HostState::Ready
-                        | HostState::Degraded
-                        | HostState::Unknown
-                        | HostState::Draining
-                )
-            {
-                host = ops::host_mark_state(conn, &a.name, s, None, status.meta.as_ref())?;
-            }
-        }
-    }
+    let eligible = !h.host_ref.is_empty()
+        && matches!(
+            h.state,
+            HostState::Ready | HostState::Degraded | HostState::Unknown
+        );
+    let state = HostState::parse(&status.state).filter(|s| {
+        eligible
+            && *s != h.state
+            && matches!(
+                s,
+                HostState::Ready | HostState::Degraded | HostState::Unknown | HostState::Draining
+            )
+    });
+    let host = match state {
+        Some(state) => ops::host_update(conn, &a.name, None, status.meta.as_ref(), |current| {
+            Ok((current.state == h.state
+                && current.updated_at == h.updated_at
+                && current.plugin_name == h.plugin_name
+                && current.host_ref == h.host_ref)
+                .then_some(state))
+        })?,
+        None => ops::host_get(conn, &a.name)?,
+    };
     ok(
         json!({ "host": host, "status": status, "link": link }),
         vec![],
@@ -307,21 +257,22 @@ pub(crate) fn host_check(ctx: &Ctx, a: &HostNameArgs) -> Result<Out> {
 
 pub(crate) fn host_drain(ctx: &Ctx, a: &HostNameArgs) -> Result<Out> {
     let conn = &ctx.conn;
-    let h = ops::host_get(conn, &a.name)?;
-    if !matches!(
-        h.state,
-        HostState::Ready | HostState::Degraded | HostState::Draining
-    ) {
-        return Err(guard(
-            "HOST_STATE",
-            format!(
-                "host '{}' is {}; only ready|degraded hosts can drain",
-                a.name, h.state
-            ),
-            json!({ "host": a.name, "state": h.state }),
-        ));
-    }
-    let h = ops::host_mark_state(conn, &a.name, HostState::Draining, None, None)?;
+    let h = ops::host_update(conn, &a.name, None, None, |h| {
+        if !matches!(
+            h.state,
+            HostState::Ready | HostState::Degraded | HostState::Draining
+        ) {
+            return Err(guard(
+                "HOST_STATE",
+                format!(
+                    "host '{}' is {}; only ready|degraded hosts can drain",
+                    a.name, h.state
+                ),
+                json!({ "host": a.name, "state": h.state }),
+            ));
+        }
+        Ok(Some(HostState::Draining))
+    })?;
     ok(
         json!({ "host": h }),
         vec![hint!("Release once no runs remain"; "host", "release", &a.name)],
@@ -330,20 +281,41 @@ pub(crate) fn host_drain(ctx: &Ctx, a: &HostNameArgs) -> Result<Out> {
 
 pub(crate) fn host_release(ctx: &Ctx, a: &HostNameArgs) -> Result<Out> {
     let conn = &ctx.conn;
-    let h = ops::host_get(conn, &a.name)?;
-    if matches!(h.state, HostState::Released | HostState::Pending) {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let h = ops::host_get(&tx, &a.name)?;
+    if matches!(h.state, HostState::Released | HostState::Pending) || h.host_ref.is_empty() {
         return Err(guard(
             "HOST_STATE",
-            format!("host '{}' is {}; nothing to release", a.name, h.state),
+            format!(
+                "host '{}' is {} or has no host reference; nothing to release",
+                a.name, h.state
+            ),
             json!({ "host": a.name, "state": h.state }),
         ));
     }
-    let busy_runs: i64 = conn.query_row(
+    let unresolved: Option<String> = tx
+        .query_row(
+            "SELECT effect_id FROM effects
+         WHERE subject_kind = 'host' AND subject_id = ?1 AND status IN ('pending','unknown')
+         ORDER BY rowid LIMIT 1",
+            [&a.name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(effect_id) = unresolved {
+        return Err(Mu3Error::GuardRefused {
+            code: "HOST_EFFECT_UNRESOLVED",
+            message: format!("host '{}' has unresolved effect {effect_id}", a.name),
+            details: json!({ "host": a.name, "effect_id": effect_id }),
+            next: vec![hint!("Reconcile the unresolved effect"; "plugin", "reconcile", &effect_id)],
+        });
+    }
+    let busy_runs: i64 = tx.query_row(
         "SELECT COUNT(*) FROM runs WHERE host_id = ?1 AND status IN ('reserved','running','unknown')",
         params![h.id],
         |r| r.get(0),
     )?;
-    let busy_ws: i64 = conn.query_row(
+    let busy_ws: i64 = tx.query_row(
         "SELECT COUNT(*) FROM workspaces WHERE host_id = ?1 AND state IN ('pending','active')",
         params![h.id],
         |r| r.get(0),
@@ -358,23 +330,20 @@ pub(crate) fn host_release(ctx: &Ctx, a: &HostNameArgs) -> Result<Out> {
             json!({ "host": a.name, "runs": busy_runs, "workspaces": busy_ws }),
         ));
     }
-    let (effect_id, _res) = match ctx.mutating(
+    let pending = plugin::begin_mutating_rpc(
+        &tx,
         &h.plugin_name,
         "host.release",
         None,
-        "host",
-        &a.name,
+        Some("host"),
+        Some(&a.name),
         json!({ "host_ref": h.host_ref }),
-    ) {
-        Ok(x) => x,
-        Err(e) => {
-            if matches!(e, Mu3Error::EffectOutcomeUnknown { .. }) {
-                let _ = ops::host_mark_state(conn, &a.name, HostState::Unknown, None, None);
-            }
-            return Err(e);
-        }
-    };
-    let h = ops::host_mark_state(conn, &a.name, HostState::Released, None, None)?;
+        None,
+    )?;
+    ctx.attach(pending.effect_id())?;
+    tx.commit()?;
+    let (effect_id, _) = pending.run(conn)?;
+    let h = ops::host_get(conn, &a.name)?;
     ok(json!({ "host": h, "effect_id": effect_id }), vec![])
 }
 

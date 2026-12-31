@@ -213,7 +213,7 @@ pub(crate) fn doctor_cmd(ctx: &Ctx, a: &DoctorArgs) -> Result<Out> {
     )
 }
 
-pub(crate) fn format_arg(arg: &Arg) -> String {
+fn format_arg_token(arg: &Arg) -> String {
     let vals: Vec<String> = arg
         .get_possible_values()
         .into_iter()
@@ -235,7 +235,7 @@ pub(crate) fn format_arg(arg: &Arg) -> String {
         arg.get_action(),
         ArgAction::SetTrue | ArgAction::SetFalse | ArgAction::Count
     );
-    let inner = if let Some(long) = arg.get_long() {
+    if let Some(long) = arg.get_long() {
         if is_flag_only {
             format!("--{long}")
         } else {
@@ -251,11 +251,15 @@ pub(crate) fn format_arg(arg: &Arg) -> String {
         format!("-- <{placeholder}...>")
     } else {
         format!("<{placeholder}>")
-    };
+    }
+}
+
+pub(crate) fn format_arg(arg: &Arg) -> String {
+    let token = format_arg_token(arg);
     if arg.is_required_set() {
-        inner
+        token
     } else {
-        format!("[{inner}]")
+        format!("[{token}]")
     }
 }
 
@@ -270,12 +274,29 @@ pub(crate) fn collect_commands(
         .collect();
     if subs.is_empty() {
         let mut parts: Vec<String> = Vec::new();
+        let groups: Vec<_> = cmd.get_groups().filter(|g| g.is_required_set()).collect();
+        let mut rendered_groups = std::collections::HashSet::new();
         for arg in cmd.get_arguments() {
             let id = arg.get_id().as_str();
             if id == "help" || id == "version" || arg.is_global_set() || arg.is_hide_set() {
                 continue;
             }
-            parts.push(format_arg(arg));
+            if let Some(group) = groups
+                .iter()
+                .find(|g| g.get_args().any(|id| id == arg.get_id()))
+            {
+                if rendered_groups.insert(group.get_id()) {
+                    let choices = group
+                        .get_args()
+                        .filter_map(|id| cmd.get_arguments().find(|arg| arg.get_id() == id))
+                        .filter(|arg| !arg.is_hide_set())
+                        .map(format_arg_token)
+                        .collect::<Vec<_>>();
+                    parts.push(format!("<{}>", choices.join("|")));
+                }
+            } else {
+                parts.push(format_arg(arg));
+            }
         }
         let path = prefix.join(" ");
         let usage = if parts.is_empty() {

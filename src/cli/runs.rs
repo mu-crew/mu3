@@ -7,33 +7,12 @@ use super::*;
 
 pub(crate) fn run_reserve(ctx: &Ctx, a: &RunReserveArgs) -> Result<Out> {
     let conn = &ctx.conn;
-    let host_id = match &a.host {
-        Some(h) => {
-            let rec = ops::host_get(conn, h)?;
-            if rec.state != HostState::Ready {
-                return Err(guard(
-                    "HOST_NOT_READY",
-                    format!(
-                        "host '{h}' is {}; it must be ready to take new runs",
-                        rec.state
-                    ),
-                    json!({ "host": h, "state": rec.state }),
-                ));
-            }
-            Some(rec.id)
-        }
-        None => None,
-    };
-    let workspace_base_sha = if let Some(w) = &a.workspace_id {
-        ops::workspace_get(conn, w)?.base_sha
-    } else {
-        None
-    };
-    // Do NOT pin base_sha to target_ref at reserve time: if target_ref moves before
-    // worktree creation, no-op work would have a non-empty base..head diff and appear
-    // landed. Local runs compute merge-base(target_ref, HEAD) at bind/settle; plugin
-    // workspace runs inherit workspace.base_sha.
-    let base_sha = workspace_base_sha;
+    let host_id = a
+        .host
+        .as_deref()
+        .map(|h| ops::host_get(conn, h).map(|rec| rec.id))
+        .transpose()?;
+    // A local run computes its base at bind/settle. Workspace runs inherit it at reserve.
     // A review/refute of a code unit judges its current run's head: pin it by default.
     let mut subject_sha = a.subject_sha.clone();
     if subject_sha.is_none() && matches!(a.kind, RunKind::Review | RunKind::Refute) {
@@ -47,7 +26,6 @@ pub(crate) fn run_reserve(ctx: &Ctx, a: &RunReserveArgs) -> Result<Out> {
         }
     }
     let mut r = RunReserve::new(&a.ws, a.kind);
-    r.base_sha = base_sha.as_deref();
     r.unit_local_id = a.unit.as_deref();
     r.wave = a.wave.as_deref();
     r.placement = a.placement;
@@ -460,12 +438,19 @@ pub(crate) fn run_reobserve(ctx: &Ctx, a: &RunReobserveArgs) -> Result<Out> {
             }),
         ));
     }
-    let has_diff = if let (Some(base), Some(p)) = (run.base_sha.as_deref(), obs.path.as_deref()) {
-        Some(git::has_non_empty_diff(Path::new(p), base, &obs.head_sha)?)
-    } else if let (Some(base), Some(r)) = (run.base_sha.as_deref(), ws.repo.as_deref()) {
-        Some(git::has_non_empty_diff(Path::new(r), base, &obs.head_sha)?)
+    let diff_repo = if obs.source == "git" {
+        obs.path.as_deref().or(ws.repo.as_deref())
     } else {
-        None
+        ensure_head_local(conn, &run, &ws, &obs.head_sha)?;
+        ws.repo.as_deref()
+    };
+    let has_diff = match (run.base_sha.as_deref(), diff_repo) {
+        (Some(base), Some(repo)) => Some(git::has_non_empty_diff(
+            Path::new(repo),
+            base,
+            &obs.head_sha,
+        )?),
+        _ => None,
     };
     let (updated, prev) = ops::run_reobserve(
         conn,
