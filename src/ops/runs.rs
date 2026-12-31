@@ -175,13 +175,37 @@ pub fn run_worktrees(conn: &Connection, ws_id: i64) -> Result<Vec<RunWorktree>> 
     })
 }
 
-/// The worktree of every in-flight run in *any* workstream: a checkout can be shared.
-pub fn in_flight_worktrees(conn: &Connection) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT worktree_path FROM runs
-         WHERE status IN ('reserved','running','unknown') AND worktree_path IS NOT NULL",
-    )?;
+/// Every distinct worktree path recorded by a run of *any* workstream.
+pub fn recorded_worktrees(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare("SELECT DISTINCT worktree_path FROM runs WHERE worktree_path IS NOT NULL")?;
     qall(&mut stmt, [], |r| r.get(0))
+}
+
+/// Matches runs that recorded the directory `?1` or anything below it (`'0'` follows `'/'`), as
+/// ranges that `idx_runs_worktree` can answer.
+const WORKTREE_WITHIN: &str =
+    "(worktree_path = ?1 OR (worktree_path > ?1 || '/' AND worktree_path < ?1 || '0'))";
+
+/// IDs of the in-flight runs of *any* workstream (a checkout can be shared) in directory `path`.
+pub fn in_flight_runs_within(conn: &Connection, path: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT id FROM runs
+         WHERE status IN ('reserved','running','unknown') AND {WORKTREE_WITHIN}
+         ORDER BY created_at, id"
+    ))?;
+    qall(&mut stmt, [path], |r| r.get(0))
+}
+
+/// The workstream's units with a run in directory `path`.
+pub fn units_within(conn: &Connection, ws_id: i64, path: &str) -> Result<Vec<Unit>> {
+    // The unary `+` keeps SQLite from walking all runs of the workstream instead.
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {UNIT_COLS} FROM units WHERE id IN (
+           SELECT unit_id FROM runs WHERE +workstream_id = ?2 AND {WORKTREE_WITHIN})
+         ORDER BY id"
+    ))?;
+    qall(&mut stmt, params![path, ws_id], unit_row)
 }
 
 /// Loads a run plus its workstream/unit and enforces the shared

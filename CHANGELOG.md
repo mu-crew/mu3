@@ -11,6 +11,11 @@
 - `mu3 wt prune` keeps worktrees that an in-flight run of another workstream is using.
 - `mu3 run bind` can no longer bind a checkout that `mu3 wt prune` or `mu3 wt rm` is deleting, and
   `wt prune` notices runs and units that changed after it started.
+- `mu3 run bind`, `wt rm` and `wt prune` treat a directory inside a checkout as the whole checkout, so
+  a run bound to a subdirectory protects it, and `run bind` records the checkout's root.
+- `mu3 wt rm` without `--force` refuses with `RUNS_IN_FLIGHT` while a run is using the worktree.
+- `mu3 wt prune` no longer reloads every unit and run for each worktree. Existing databases gain a
+  lookup index on open; `user_version` is unchanged.
 - `mu3 wt add`, `wt rm` and `wt prune` refuse an archived workstream before they change git, not after.
 - `mu3 wt add` validates `--from`, and ignores replace refs and grafts, so it checks out the commit
   it reports.
@@ -22,7 +27,7 @@
   close leaves no landing behind. It refuses when the unit moved to another run in the meantime.
 - `mu3 run settle` refuses when `link.fetch` moved the target ref or did not leave the head at
   `refs/mu3/<run_id>`, and keeps refusing while the target ref still contains a head put there by
-  such a fetch.
+  such a fetch. It waits for a concurrent `mu3 run fetch` of the same run to be verified.
 - `mu3 run reserve` refuses workspaces that are not active or belong to another workstream.
 - Concurrent `mu3 run bind` calls can no longer leave a run with one workspace's ID and another's head.
 - `mu3 next` no longer suggests closing a unit based on the landing of an earlier head, or starting

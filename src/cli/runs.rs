@@ -1,4 +1,8 @@
-use super::wt::{abs_path, lock_checkout, managed_wt_path};
+use std::fs::File;
+
+use super::wt::{
+    abs_path, checkout_root, lock_checkout, lock_file, managed_wt_path, same_checkout,
+};
 use super::*;
 
 // ===========================================================================
@@ -97,7 +101,7 @@ pub(crate) fn observe_workspace(conn: &Connection, w: &WorkspaceRecord) -> Resul
                 head_sha: o.head_sha,
                 branch: o.branch,
                 base_sha: w.base_sha.clone(),
-                path: Some(path_string(Path::new(&w.path))),
+                path: Some(path_string(&git::worktree_root(Path::new(&w.path))?)),
                 dirty: o.dirty,
                 untracked_count: o.untracked_count,
             })
@@ -152,7 +156,7 @@ pub(crate) fn observe_run(
                 head_sha: o.head_sha,
                 branch: o.branch,
                 base_sha: None,
-                path: Some(path_string(&p)),
+                path: Some(path_string(&git::worktree_root(&p)?)),
                 dirty: o.dirty,
                 untracked_count: o.untracked_count,
             }));
@@ -224,8 +228,8 @@ pub(crate) fn run_bind(ctx: &Ctx, a: &RunBindArgs) -> Result<Out> {
             .clone()
             .or_else(|| run.worktree_path.as_ref().map(PathBuf::from)),
     };
-    let _lock = match &checkout {
-        Some(p) => lock_checkout(ctx, p)?,
+    let _lock = match checkout.and_then(|p| checkout_root(&p)) {
+        Some(root) => Some(lock_checkout(ctx, &root)?),
         None => None,
     };
 
@@ -275,12 +279,23 @@ fn is_fetch_rejection(e: &Mu3Error) -> bool {
     matches!(e.code(), "TARGET_REF_MOVED" | "FETCH_VERIFY_FAILED")
 }
 
+/// Waits for the lock on fetching `run`; hold the returned file to keep it. `link.fetch` writes
+/// `refs/mu3/<run_id>` before mu3 can check what else it moved, so whoever relies on that ref must
+/// wait until the fetch is verified and a rejection is recorded.
+fn lock_fetch(ctx: &Ctx, run: &Run) -> Result<File> {
+    let file = lock_file(ctx, "run-locks", run.id.as_bytes())?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Ensure `head` exists in the workstream repo, collecting it through `link.fetch`
 /// when the run's host/workspace is plugin-backed.
 ///
 /// A rejected fetch can still leave the commit in the object store, or even on the target, so a
 /// commit that is there but was not collected is fetched (and verified) again. That fetch is allowed
 /// to fail for any other reason, because the commit may have arrived some other way.
+///
+/// The caller must hold [`lock_fetch`].
 pub(crate) fn ensure_head_local(
     conn: &Connection,
     run: &Run,
@@ -342,6 +357,7 @@ fn fetch_ref(run: &Run) -> String {
     format!("refs/mu3/{}", run.id)
 }
 
+/// The caller must hold [`lock_fetch`].
 pub(crate) fn fetch_head(
     conn: &Connection,
     run: &Run,
@@ -455,9 +471,9 @@ pub(crate) fn run_reobserve(ctx: &Ctx, a: &RunReobserveArgs) -> Result<Out> {
     if let (Some(passed), Some(bound)) = (&a.worktree, &run.worktree_path) {
         let passed_abs = abs_path(passed)?;
         let bound_abs = abs_path(Path::new(bound))?;
-        let p_canon = std::fs::canonicalize(&passed_abs).unwrap_or(passed_abs);
-        let b_canon = std::fs::canonicalize(&bound_abs).unwrap_or(bound_abs);
-        if p_canon != b_canon {
+        if !same_checkout(&passed_abs, &bound_abs) {
+            let p_canon = std::fs::canonicalize(&passed_abs).unwrap_or(passed_abs);
+            let b_canon = std::fs::canonicalize(&bound_abs).unwrap_or(bound_abs);
             return Err(guard(
                 "WORKTREE_MISMATCH",
                 format!(
@@ -555,6 +571,8 @@ pub(crate) fn run_reobserve(ctx: &Ctx, a: &RunReobserveArgs) -> Result<Out> {
 
 pub(crate) fn run_fetch(ctx: &Ctx, a: &RunIdArgs) -> Result<Out> {
     let conn = &ctx.conn;
+    let _lock = lock_fetch(ctx, &ops::run_get(conn, &a.run_id)?)?;
+    // Read under the lock: a settle that just finished may have changed the head.
     let run = ops::run_get(conn, &a.run_id)?;
     let ws = ws_by_row_id(conn, run.workstream_id)?;
     let Some(head) = run.head_sha.clone() else {
@@ -586,7 +604,7 @@ pub(crate) fn run_settle(ctx: &Ctx, a: &RunSettleArgs) -> Result<Out> {
     let ws = ws_by_row_id(conn, run.workstream_id)?;
     let must_observe = a.status == RunStatus::Done && run.kind == RunKind::Work;
     if let (Some(bound), Some(given)) = (&run.worktree_path, &a.worktree) {
-        if path_string(given) != path_string(Path::new(bound)) {
+        if !same_checkout(given, Path::new(bound)) {
             return Err(guard(
                 "WORKTREE_MISMATCH",
                 format!(
@@ -617,18 +635,23 @@ pub(crate) fn run_settle(ctx: &Ctx, a: &RunSettleArgs) -> Result<Out> {
     // 2. Non-empty diff (only meaningful for `done` work runs).
     let mut has_diff: Option<bool> = None;
     let mut diff_err: Option<String> = None;
+    // Held until the run is settled, so no fetch of this run can move the target in between.
+    let mut _fetch_lock: Option<File> = None;
     if must_observe {
         if let (Some(b), Some(h)) = (base.as_deref(), head.as_deref()) {
             let diff_repo = match &observed {
                 Some(o) if o.source == "git" => o.path.clone().map(PathBuf::from),
-                _ => match ensure_head_local(conn, &run, &ws, h) {
-                    Ok(()) => ws.repo.clone().map(PathBuf::from),
-                    Err(e) if is_fetch_rejection(&e) => return Err(e),
-                    Err(e) => {
-                        diff_err = Some(e.to_string());
-                        None
+                _ => {
+                    _fetch_lock = Some(lock_fetch(ctx, &run)?);
+                    match ensure_head_local(conn, &run, &ws, h) {
+                        Ok(()) => ws.repo.clone().map(PathBuf::from),
+                        Err(e) if is_fetch_rejection(&e) => return Err(e),
+                        Err(e) => {
+                            diff_err = Some(e.to_string());
+                            None
+                        }
                     }
-                },
+                }
             };
             if let Some(repo) = diff_repo {
                 match git::has_non_empty_diff(&repo, b, h) {

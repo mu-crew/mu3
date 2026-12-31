@@ -4277,16 +4277,17 @@ fn wt_prune_sees_changes_made_while_it_runs() {
 
 #[test]
 fn wt_removal_and_run_bind_exclude_each_other() {
-    for verb in [
-        &["wt", "prune", "--ws", "w"][..],
-        &["wt", "rm", "--ws", "w", "u"],
-    ] {
+    let prune = &["wt", "prune", "--ws", "w"][..];
+    let rm = &["wt", "rm", "--ws", "w", "u"][..];
+    // Binding a subdirectory takes the lock of the whole checkout.
+    for (verb, bound_dir) in [(prune, "."), (rm, "."), (prune, "sub"), (rm, "sub")] {
         let e = env();
         let repo = init_repo(&e);
         ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
         ok(&e, &["unit", "add", "--ws", "w", "u", "u"]);
         let r = ok(&e, &["wt", "add", "--ws", "w", "u"]);
         let wt = PathBuf::from(str_of(&r.data()["worktree_path"]));
+        fs::create_dir_all(wt.join(bound_dir)).unwrap();
         let r = ok(&e, &["run", "reserve", "--ws", "w", "--unit", "u"]);
         let run = str_of(&r.data()["run"]["id"]);
 
@@ -4298,7 +4299,7 @@ fn wt_removal_and_run_bind_exclude_each_other() {
             "status --porcelain",
             &format!(
                 "($MU3 run bind {run} --worktree '{}' >'{out}.tmp' 2>&1; mv '{out}.tmp' '{out}') & sleep 1",
-                wt.display(),
+                wt.join(bound_dir).display(),
                 out = bound.display()
             ),
             verb,
@@ -4310,11 +4311,93 @@ fn wt_removal_and_run_bind_exclude_each_other() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let bound = fs::read_to_string(&bound).unwrap();
-        assert!(bound.contains("WORKTREE_GONE"), "{verb:?}: {bound}");
+        assert!(
+            bound.contains("WORKTREE_GONE"),
+            "{verb:?} {bound_dir}: {bound}"
+        );
         assert!(!wt.exists());
         let runs = ok(&e, &["run", "list", "--ws", "w"]);
         assert_eq!(runs.data()["runs"][0]["status"], "reserved");
     }
+}
+
+#[test]
+fn a_run_in_a_subdirectory_uses_the_whole_checkout() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    ok(&e, &["unit", "add", "--ws", "w", "u", "u"]);
+    let r = ok(&e, &["wt", "add", "--ws", "w", "u"]);
+    let wt = PathBuf::from(str_of(&r.data()["worktree_path"]));
+    let sub = wt.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let r = ok(&e, &["run", "reserve", "--ws", "w", "--unit", "u"]);
+    let run = str_of(&r.data()["run"]["id"]);
+    let r = ok(&e, &["run", "bind", &run, "--worktree", s(&sub)]);
+    assert_eq!(r.data()["run"]["worktree_path"], s(&wt));
+
+    let rm = ["wt", "rm", "--ws", "w", "u"];
+    let assert_in_use = |why: &str| {
+        let r = refused(&e, &rm, 2, "RUNS_IN_FLIGHT");
+        assert_eq!(
+            r.json["error"]["details"]["runs"],
+            serde_json::json!([run]),
+            "{why}"
+        );
+        let r = ok(&e, &["wt", "prune", "--ws", "w"]);
+        let skipped = &r.data()["skipped"][0];
+        assert_eq!(skipped["reason"], "in_flight_run", "{why}: {}", r.raw);
+        assert_eq!(skipped["path"], s(&wt), "{why}");
+        assert!(wt.is_dir(), "{why}");
+    };
+    assert_in_use("bound");
+
+    // Older versions recorded the subdirectory, and a parent directory may have moved since.
+    let db = rusqlite::Connection::open(&e.db).unwrap();
+    let record = |path: &Path| {
+        db.execute("UPDATE runs SET worktree_path = ?1", [s(path)])
+            .unwrap();
+    };
+    record(&sub);
+    assert_in_use("recorded subdirectory");
+    let link = e.root.join("old-state");
+    std::os::unix::fs::symlink(wt.parent().unwrap(), &link).unwrap();
+    record(&link.join("u/sub"));
+    assert_in_use("moved");
+
+    // Any directory of the checkout names it, and unlanded work there still counts.
+    commit_file(&sub, "work.txt", "work");
+    let other = e.root.join("elsewhere");
+    git(&repo, &["worktree", "add", "--detach", s(&other)]);
+    let settle = ["run", "settle", &run, "--status", "done", "--worktree"];
+    let with = |dir| [&settle[..], &[dir]].concat();
+    refused(&e, &with(s(&other)), 2, "WORKTREE_MISMATCH");
+    ok(&e, &with(s(&sub)));
+    refused(&e, &rm, 2, "WORKTREE_UNLANDED");
+    let r = ok(&e, &["wt", "prune", "--ws", "w"]);
+    assert_eq!(r.data()["skipped"][0]["reason"], "unlanded", "{}", r.raw);
+
+    ok(&e, &["run", "reobserve", &run, "--worktree", s(&wt)]);
+    let r = ok(&e, &[&rm[..], &["--force", "--reason", "r"]].concat());
+    assert_eq!(r.data()["worktree_path"], s(&wt));
+    assert!(!wt.exists());
+}
+
+#[test]
+fn forced_wt_rm_removes_a_worktree_in_use() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    ok(&e, &["unit", "add", "--ws", "w", "u", "u"]);
+    let r = ok(&e, &["wt", "add", "--ws", "w", "u"]);
+    let wt = PathBuf::from(str_of(&r.data()["worktree_path"]));
+    let r = ok(&e, &["run", "reserve", "--ws", "w", "--unit", "u"]);
+    ok(&e, &["run", "bind", &str_of(&r.data()["run"]["id"])]);
+
+    refused(&e, &["wt", "rm", "--ws", "w", "u"], 2, "RUNS_IN_FLIGHT");
+    let force = ["--force", "--reason", "r"];
+    ok(&e, &[&["wt", "rm", "--ws", "w", "u"][..], &force].concat());
+    assert!(!wt.exists());
 }
 
 #[test]
@@ -4423,8 +4506,19 @@ fn wt_prune_keeps_a_worktree_used_by_another_workstream() {
     assert!(!wt.exists());
 }
 
-#[test]
-fn run_settle_refuses_a_rejected_link_fetch() {
+/// A reserved run in a plugin-backed workspace, whose head only `link.fetch` can collect.
+struct RemoteRun {
+    e: Env,
+    repo: PathBuf,
+    /// Where `refs/heads/main` of `repo` starts out.
+    base: String,
+    head: String,
+    run: String,
+    /// File that decides which refs `link.fetch` moves.
+    mode: PathBuf,
+}
+
+fn remote_run() -> RemoteRun {
     let e = env();
     let repo = init_repo(&e);
     let base = git(&repo, &["rev-parse", "HEAD"]);
@@ -4448,6 +4542,8 @@ fn run_settle_refuses_a_rejected_link_fetch() {
       crash) git -C "{repo}" update-ref refs/heads/main {head}; exit 1 ;;
       both) git -C "{repo}" update-ref refs/heads/main {head}; git -C "{repo}" update-ref "$ref" {head} ;;
       good) git -C "{repo}" update-ref "$ref" {head} ;;
+      slow) git -C "{repo}" update-ref refs/heads/main {head}; git -C "{repo}" update-ref "$ref" {head}
+        touch "{mode}.moved"; sleep 2 ;;
     esac
     printf '{{"jsonrpc":"2.0","id":%s,"result":{{"fetched_sha":"{head}"}}}}\n' "$id" ;;"#,
         remote = remote.display(),
@@ -4496,6 +4592,26 @@ fn run_settle_refuses_a_rejected_link_fetch() {
         ],
     );
     let run = str_of(&r.data()["run"]["id"]);
+    RemoteRun {
+        e,
+        repo,
+        base,
+        head,
+        run,
+        mode,
+    }
+}
+
+#[test]
+fn run_settle_refuses_a_rejected_link_fetch() {
+    let RemoteRun {
+        e,
+        repo,
+        base,
+        head,
+        run,
+        mode,
+    } = remote_run();
     let settle = ["run", "settle", &run, "--status", "done"];
 
     // The second attempt finds the commit the first one left behind, and must refuse as well.
@@ -4532,6 +4648,28 @@ fn run_settle_refuses_a_rejected_link_fetch() {
     git(&repo, &["update-ref", "refs/heads/main", &head]);
     ok(&e, &["run", "fetch", &run]);
     ok(&e, &["land", "check", "--ws", "w", "u", "--close"]);
+}
+
+#[test]
+fn run_settle_waits_for_a_fetch_of_the_same_run() {
+    let r = remote_run();
+    ok(&r.e, &["run", "bind", &r.run]);
+    fs::write(&r.mode, "slow").unwrap();
+    let moved = r.mode.with_extension("moved");
+    std::thread::scope(|scope| {
+        let fetch = scope.spawn(|| run_bin(&r.e, &["run", "fetch", &r.run]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !moved.exists() {
+            assert!(std::time::Instant::now() < deadline, "no fetch started");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // The head is at refs/mu3/<run_id> now, but the fetch that put it there gets rejected.
+        let settle = ["run", "settle", &r.run, "--status", "done"];
+        refused(&r.e, &settle, 2, "TARGET_REF_MOVED");
+        assert_eq!(fetch.join().unwrap().err_code(), "TARGET_REF_MOVED");
+    });
+    let runs = ok(&r.e, &["run", "list", "--ws", "w"]);
+    assert_eq!(runs.data()["runs"][0]["status"], "running");
 }
 
 #[test]

@@ -5,9 +5,9 @@ use std::process::Command;
 
 use mu3::error::Mu3Error;
 use mu3::git::{
-    commit_exists, default_target_ref, ensure_complete_repo, evaluate_landing, has_non_empty_diff,
-    is_ancestor, is_valid_sha, observe_worktree, patch_id_of_range, resolve_ref,
-    validate_target_ref, worktree_add,
+    commit_exists, default_target_ref, ensure_complete_repo, evaluate_landing, git_version,
+    has_non_empty_diff, is_ancestor, is_valid_sha, observe_worktree, patch_id_of_range,
+    resolve_ref, validate_target_ref, worktree_add,
 };
 use mu3::model::LandingRung;
 use tempfile::TempDir;
@@ -642,6 +642,17 @@ fn append(path: &Path, parts: &[&[u8]]) {
     f.write_all(&parts.concat()).unwrap();
 }
 
+/// Is the installed Git older than 2.31, which ignores `GIT_CONFIG_COUNT`?
+fn git_lacks_config_env() -> bool {
+    let version = git_version().unwrap();
+    let mut parts = version
+        .strip_prefix("git version ")
+        .unwrap()
+        .split('.')
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    (parts.next().unwrap(), parts.next().unwrap()) < (2, 31)
+}
+
 #[test]
 fn filters_with_awkward_names_never_run() {
     for name in [&b"a=b"[..], b"with.dot", b"caf\xe9"] {
@@ -668,10 +679,18 @@ fn filters_with_awkward_names_never_run() {
             .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
             .unwrap();
         let shown = String::from_utf8_lossy(name);
+        let wt = t.path().join("wt");
+        if name.contains(&b'=') && git_lacks_config_env() {
+            // Such a driver cannot be disabled there, so mu3 must refuse before running it.
+            for r in [observe_worktree(&d), worktree_add(&d, &wt, "main")] {
+                assert_eq!(r.unwrap_err().code(), "GIT_TOO_OLD", "{shown}");
+            }
+            assert!(!marker.exists(), "{shown}: a filter was executed");
+            continue;
+        }
         assert!(!observe_worktree(&d).unwrap().dirty, "{shown}");
         assert!(!marker.exists(), "{shown}: clean filter was executed");
 
-        let wt = t.path().join("wt");
         assert!(!worktree_add(&d, &wt, "main").unwrap().dirty, "{shown}");
         assert!(!marker.exists(), "{shown}: smudge filter was executed");
         assert_eq!(fs::read_to_string(wt.join("f.txt")).unwrap(), lines("f"));

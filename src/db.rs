@@ -259,6 +259,11 @@ const LOOKUP_INDEXES: &[(&str, &str)] = &[
         "CREATE INDEX IF NOT EXISTS idx_events_ws_human_needed
            ON events(workstream_id) WHERE kind = 'human_needed'",
     ),
+    (
+        "idx_runs_worktree",
+        "CREATE INDEX IF NOT EXISTS idx_runs_worktree
+           ON runs(worktree_path) WHERE worktree_path IS NOT NULL",
+    ),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);

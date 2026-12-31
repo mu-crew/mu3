@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
@@ -899,10 +899,14 @@ pub fn is_git_repo(path: &Path) -> bool {
     run_git(path, &["rev-parse", "--git-dir"]).is_ok_and(|o| o.success())
 }
 
-/// Return the canonical path of the repository's primary/main working tree (`--show-toplevel`).
-pub fn main_worktree_path(repo: &Path) -> Result<std::path::PathBuf> {
-    let top = run_git_ok(repo, &["rev-parse", "--show-toplevel"])?.stdout_str();
-    let p = std::path::PathBuf::from(top);
+/// The canonical root of the working tree that contains `path` (`--show-toplevel`).
+pub fn worktree_root(path: &Path) -> Result<PathBuf> {
+    let mut top = run_git_ok(path, &["rev-parse", "--show-toplevel"])?.stdout;
+    // Paths are arbitrary bytes: strip only the newline that git appends.
+    if top.last() == Some(&b'\n') {
+        top.pop();
+    }
+    let p = PathBuf::from(OsString::from_vec(top));
     Ok(std::fs::canonicalize(&p).unwrap_or(p))
 }
 
