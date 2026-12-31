@@ -9,6 +9,11 @@ use std::process::Command;
 use serde_json::Value;
 use tempfile::{tempdir, TempDir};
 
+mod common {
+    pub mod git;
+}
+use common::git::git;
+
 // ---------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------
@@ -152,33 +157,6 @@ fn refused(env: &Env, args: &[&str], code: i32, err_code: &str) -> Res {
     assert_eq!(r.code, code, "mu3 {args:?}: {}", r.raw);
     assert_eq!(r.err_code(), err_code, "mu3 {args:?}: {}", r.raw);
     r
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args([
-            "-c",
-            "user.name=mu3 test",
-            "-c",
-            "user.email=mu3@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "init.defaultBranch=main",
-        ])
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 fn init_repo(env: &Env) -> PathBuf {
