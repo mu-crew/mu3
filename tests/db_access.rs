@@ -151,7 +151,7 @@ fn populate(c: &Connection) {
     reserve(c, Some("waved"), RunKind::Work, Some("open"));
     let arm = reserve(c, Some("finding"), RunKind::Explore, Some("closed"));
     run_settle(c, &arm.id, &RunSettle::new(RunStatus::Done)).unwrap();
-    run_dispose(c, &arm.id, Disposition::Dropped, "not needed", false).unwrap();
+    run_dispose(c, &arm.id, Disposition::Dropped, "not needed", false, None).unwrap();
     reserve(c, None, RunKind::Explore, Some("open"));
 
     for (body, resolved) in [("answered", true), ("pending", false)] {

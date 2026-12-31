@@ -605,8 +605,56 @@ pub fn unit_state<F>(
     local_id: &str,
     target: UnitStatus,
     opts: StateOpts<'_>,
-    mut live_landing_solid: F,
+    live_landing_solid: F,
 ) -> Result<UnitStateOutcome>
+where
+    F: FnMut(&Unit, &Run) -> Result<bool>,
+{
+    transition(
+        conn,
+        ws_name,
+        local_id,
+        target,
+        opts,
+        None,
+        live_landing_solid,
+    )
+    .map(|(outcome, _)| outcome)
+}
+
+/// Moves a unit to `done` under the Close Guard and records its landing proof in the same
+/// transaction, so a refused close never leaves a landing row behind.
+pub fn unit_close_with_landing<F>(
+    conn: &Connection,
+    ws_name: &str,
+    local_id: &str,
+    landing: &LandingInput<'_>,
+    live_landing_solid: F,
+) -> Result<(UnitStateOutcome, Option<Landing>)>
+where
+    F: FnMut(&Unit, &Run) -> Result<bool>,
+{
+    transition(
+        conn,
+        ws_name,
+        local_id,
+        UnitStatus::Done,
+        StateOpts::default(),
+        Some(landing),
+        live_landing_solid,
+    )
+}
+
+/// [`unit_state`], plus the landing to record if (and only if) the unit is `done` afterwards.
+fn transition<F>(
+    conn: &Connection,
+    ws_name: &str,
+    local_id: &str,
+    target: UnitStatus,
+    opts: StateOpts<'_>,
+    landing: Option<&LandingInput<'_>>,
+    mut live_landing_solid: F,
+) -> Result<(UnitStateOutcome, Option<Landing>)>
 where
     F: FnMut(&Unit, &Run) -> Result<bool>,
 {
@@ -632,15 +680,8 @@ where
     }
     // `--dry-run` on an already-done unit still evaluates the Close Guard below.
     if from == target && !(target == UnitStatus::Done && opts.dry_run) {
-        return Ok(UnitStateOutcome {
-            unit,
-            from,
-            changed: false,
-            dry_run: opts.dry_run,
-            forced: false,
-            would_pass: true,
-            violations: vec![],
-        });
+        let landing = landing.map(|l| landing_record(conn, l)).transpose()?;
+        return Ok((unchanged(unit, opts.dry_run), landing));
     }
 
     if target != UnitStatus::Done {
@@ -648,6 +689,11 @@ where
         let ws = ws_by_id(&tx, ws.id)?;
         require_ws_open(&ws)?;
         let unit = unit_by_id(&tx, unit.id)?;
+        // Another writer may have moved the unit since the read above.
+        let from = unit.status;
+        if from == target {
+            return Ok((unchanged(unit, opts.dry_run), None));
+        }
         // Moving a blocker away from `done` (even to rejected/wontfix) would let done
         // dependents keep standing on a blocker that skipped the Close Guard.
         if !target.is_terminal() || unit.status == UnitStatus::Done {
@@ -657,15 +703,7 @@ where
             }
         }
         if opts.dry_run {
-            return Ok(UnitStateOutcome {
-                unit,
-                from,
-                changed: false,
-                dry_run: true,
-                forced: false,
-                would_pass: true,
-                violations: vec![],
-            });
+            return Ok((unchanged(unit, true), None));
         }
         tx.execute(
             "UPDATE units SET status = ?2, updated_at = ?3 WHERE id = ?1",
@@ -691,7 +729,7 @@ where
         }
         let unit = unit_by_id(&tx, unit.id)?;
         tx.commit()?;
-        return Ok(UnitStateOutcome {
+        let outcome = UnitStateOutcome {
             unit,
             from,
             changed: true,
@@ -699,7 +737,8 @@ where
             forced: false,
             would_pass: true,
             violations: vec![],
-        });
+        };
+        return Ok((outcome, None));
     }
 
     // ---- target == Done: Close Guard ----
@@ -709,7 +748,7 @@ where
     violations.extend(run_landing_checks(&targets, &mut live_landing_solid));
 
     if opts.dry_run {
-        return Ok(UnitStateOutcome {
+        let outcome = UnitStateOutcome {
             unit,
             from,
             changed: false,
@@ -717,7 +756,8 @@ where
             forced: false,
             would_pass: violations.is_empty(),
             violations,
-        });
+        };
+        return Ok((outcome, None));
     }
     if !violations.is_empty() && !opts.force {
         return Err(guard_error("unit state done", &violations));
@@ -761,9 +801,10 @@ where
         "UPDATE units SET status = 'done', updated_at = ?2 WHERE id = ?1",
         params![unit.id, now_utc()],
     )?;
+    let landing = landing.map(|l| landing_insert(&tx, l)).transpose()?;
     let unit = unit_by_id(&tx, unit.id)?;
     tx.commit()?;
-    Ok(UnitStateOutcome {
+    let outcome = UnitStateOutcome {
         unit,
         from,
         changed: true,
@@ -771,5 +812,19 @@ where
         forced,
         would_pass: !forced,
         violations: final_v,
-    })
+    };
+    Ok((outcome, landing))
+}
+
+/// The outcome of a transition that wrote nothing.
+fn unchanged(unit: Unit, dry_run: bool) -> UnitStateOutcome {
+    UnitStateOutcome {
+        from: unit.status,
+        unit,
+        changed: false,
+        dry_run,
+        forced: false,
+        would_pass: true,
+        violations: vec![],
+    }
 }

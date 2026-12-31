@@ -83,6 +83,9 @@ pub fn run_reserve(conn: &Connection, args: &RunReserve<'_>) -> Result<Run> {
         }
         None => None,
     };
+    if let Some(id) = args.workspace_id {
+        require_workspace_active(&workspace_get(&tx, id)?, ws.id)?;
+    }
     let id = uuid::Uuid::new_v4().to_string();
     tx.execute(
         "INSERT INTO runs (id, workstream_id, unit_id, wave, workspace_id, kind, placement, harness, host_id, env_id,
@@ -172,6 +175,15 @@ pub fn run_worktrees(conn: &Connection, ws_id: i64) -> Result<Vec<RunWorktree>> 
     })
 }
 
+/// The worktree of every in-flight run in *any* workstream: a checkout can be shared.
+pub fn in_flight_worktrees(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT worktree_path FROM runs
+         WHERE status IN ('reserved','running','unknown') AND worktree_path IS NOT NULL",
+    )?;
+    qall(&mut stmt, [], |r| r.get(0))
+}
+
 /// Loads a run plus its workstream/unit and enforces the shared
 /// "closed workstream / done unit" refusals for run mutations.
 fn load_run_ctx(
@@ -198,7 +210,8 @@ pub struct RunBind<'a> {
     pub external_run_id: Option<&'a str>,
     pub external_thread_id: Option<&'a str>,
     pub session_ref: Option<&'a str>,
-    /// Attached only while the run has no workspace yet (never rebinds).
+    /// The workspace `worktree_path` / `branch` / `head_sha` were observed in, if any. Attached
+    /// while the run has none yet; a run that is on another workspace refuses the bind.
     pub workspace_id: Option<&'a str>,
     pub worktree_path: Option<&'a str>,
     pub branch: Option<&'a str>,
@@ -210,6 +223,14 @@ pub struct RunBind<'a> {
     pub harness: Option<Harness>,
     pub provider: Option<&'a str>,
     pub model: Option<&'a str>,
+}
+
+pub fn run_workspace_conflict(run_id: &str, existing: &str) -> Mu3Error {
+    refuse(
+        "RUN_WORKSPACE_CONFLICT",
+        format!("run {run_id} is already attached to workspace {existing}"),
+        json!({ "run": run_id, "workspace": existing }),
+    )
 }
 
 /// Binds a reserved run to its external identity and marks it `running`.
@@ -229,6 +250,24 @@ pub fn run_bind(conn: &Connection, run_id: &str, bind: &RunBind<'_>) -> Result<R
             ),
             json!({ "run": run_id, "status": run.status }),
         ));
+    }
+    match run.workspace_id.as_deref() {
+        // The caller observed its SHAs outside this transaction: never mix them with a workspace
+        // that another bind attached in the meantime.
+        Some(existing) => {
+            let observed_elsewhere = match bind.workspace_id {
+                Some(id) => id != existing,
+                None => bind.worktree_path.is_some() || bind.head_sha.is_some(),
+            };
+            if observed_elsewhere {
+                return Err(run_workspace_conflict(run_id, existing));
+            }
+        }
+        None => {
+            if let Some(id) = bind.workspace_id {
+                require_workspace_active(&workspace_get(&tx, id)?, run.workstream_id)?;
+            }
+        }
     }
     let harness_str = bind.harness.as_ref().map(Harness::as_str);
     tx.execute(
@@ -567,14 +606,16 @@ pub fn run_reobserve(
 
 /// Records a disposition for a `work|explore` run.
 ///
-/// Callers run any worktree-cleanliness checks (`WORKTREE_GONE`,
-/// `STATUS_UNOBSERVABLE`, dirty/untracked) *before* calling this.
+/// Keeping or deferring a `work` run of a code unit needs the worktree checks (`WORKTREE_GONE`,
+/// `STATUS_UNOBSERVABLE`, dirty/untracked) that callers run *before* calling this. `verified_head`
+/// is the head they checked; if it is not the run's head any more, the disposition is refused.
 pub fn run_dispose(
     conn: &Connection,
     run_id: &str,
     disposition: Disposition,
     reason: &str,
     redispose: bool,
+    verified_head: Option<&str>,
 ) -> Result<Run> {
     let reason = need_reason(Some(reason), "run dispose")?;
     let tx = begin(conn)?;
@@ -631,6 +672,20 @@ pub fn run_dispose(
 
     if run.kind == RunKind::Work {
         if let Some(u) = &unit {
+            if disposition != Disposition::Dropped
+                && run.status == RunStatus::Done
+                && u.deliverable == Deliverable::Code
+                && (verified_head.is_none() || verified_head != run.head_sha.as_deref())
+            {
+                return Err(refuse(
+                    "HEAD_MISMATCH",
+                    format!(
+                        "the checkout of run {run_id} was not checked at its current head {}; retry",
+                        run.head_sha.as_deref().unwrap_or("<none>")
+                    ),
+                    json!({ "run": run_id, "verified_head": verified_head, "run_head": run.head_sha }),
+                ));
+            }
             match disposition {
                 Disposition::Kept => {
                     let winner: Option<String> = tx

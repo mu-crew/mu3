@@ -8,10 +8,12 @@
 //!   -c core.commitGraph=false`;
 //! * for diffs additionally passes `--no-ext-diff --no-textconv --no-color`.
 //!
-//! Only read-only plumbing/porcelain is used; nothing here writes to the repository.
+//! Only read-only plumbing/porcelain is used, except by the `worktree_*` helpers behind `mu3 wt`.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::io::Write;
+use std::os::unix::ffi::OsStringExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -66,17 +68,15 @@ impl GitOutput {
     }
 }
 
-/// Build a hardened, read-only `git` command rooted at `repo`.
-fn git_command(repo: &Path) -> Command {
+/// The hardening shared by every `git` command, read-only or not, rooted at `repo`.
+fn hardened_git(repo: &Path) -> Command {
     let mut cmd = Command::new("git");
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
             cmd.env_remove(&key);
         }
     }
-    cmd.env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
         // Grafts (`.git/info/grafts`) rewrite history just like replace refs; ignore them.
         .env("GIT_GRAFT_FILE", "/dev/null")
         .env("LC_ALL", "C");
@@ -90,6 +90,14 @@ fn git_command(repo: &Path) -> Command {
         .arg("core.commitGraph=false")
         .arg("-C")
         .arg(repo);
+    cmd
+}
+
+/// Build a hardened, read-only `git` command rooted at `repo`.
+fn git_command(repo: &Path) -> Command {
+    let mut cmd = hardened_git(repo);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1");
     cmd
 }
 
@@ -136,7 +144,11 @@ fn describe(args: &[&str]) -> String {
 }
 
 fn run_git(repo: &Path, args: &[&str]) -> Result<GitOutput> {
-    let out = git_command(repo)
+    run_git_command(git_command(repo), args)
+}
+
+fn run_git_command(mut cmd: Command, args: &[&str]) -> Result<GitOutput> {
+    let out = cmd
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -447,10 +459,14 @@ pub fn patch_id_of_range(repo: &Path, from_sha: &str, to_sha: &str) -> Result<Op
 // Worktree observation
 // ---------------------------------------------------------------------------
 
-/// `-c` values that disable every configured `filter.<name>.{clean,smudge,process}` driver.
-fn filter_neutralisers(path: &Path) -> Result<Vec<String>> {
+/// Disable every `filter.<name>.{clean,smudge,process}` driver configured at `path` for `cmd`.
+///
+/// The overrides go through `GIT_CONFIG_COUNT`, which takes keys and values separately: `-c`
+/// splits its argument at the first `=`, so it cannot address a driver named e.g. `a=b`.
+fn neutralise_filters(cmd: &mut Command, path: &Path) -> Result<()> {
     let args = [
         "config",
+        "-z",
         "--name-only",
         "--get-regexp",
         r"^filter\..*\.(clean|smudge|process|required)$",
@@ -458,30 +474,39 @@ fn filter_neutralisers(path: &Path) -> Result<Vec<String>> {
     let out = run_git(path, &args)?;
     match out.code {
         Some(0) => {}
-        Some(1) => return Ok(Vec::new()),
+        Some(1) => return Ok(()),
         _ => return Err(git_failure(&args, &out)),
     }
-    let mut names: Vec<String> = Vec::new();
-    for key in out.stdout_str().lines() {
-        let Some(rest) = key.strip_prefix("filter.") else {
+    // Driver names are arbitrary bytes, so keep them raw instead of decoding lossily.
+    let mut drivers: Vec<&[u8]> = Vec::new();
+    for key in out.stdout.split(|b| *b == 0) {
+        let Some(dot) = key.iter().rposition(|b| *b == b'.') else {
             continue;
         };
-        let Some((name, _var)) = rest.rsplit_once('.') else {
-            continue;
-        };
-        if !names.iter().any(|n| n == name) {
-            names.push(name.to_string());
+        let driver = &key[..dot];
+        if !drivers.contains(&driver) {
+            drivers.push(driver);
         }
     }
-    let mut overrides = Vec::new();
-    for name in names {
-        overrides.push(format!("filter.{name}.clean="));
-        overrides.push(format!("filter.{name}.smudge="));
-        overrides.push(format!("filter.{name}.process="));
+    let mut count = 0usize;
+    for driver in drivers {
         // `required=true` with an empty driver would make git fail instead of passing through.
-        overrides.push(format!("filter.{name}.required=false"));
+        for (var, value) in [
+            ("clean", ""),
+            ("smudge", ""),
+            ("process", ""),
+            ("required", "false"),
+        ] {
+            let mut key = OsString::from_vec(driver.to_vec());
+            key.push(".");
+            key.push(var);
+            cmd.env(format!("GIT_CONFIG_KEY_{count}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{count}"), value);
+            count += 1;
+        }
     }
-    Ok(overrides)
+    cmd.env("GIT_CONFIG_COUNT", count.to_string());
+    Ok(())
 }
 
 /// Observe HEAD / branch / cleanliness of the worktree at `path`.
@@ -514,19 +539,18 @@ pub fn observe_worktree(path: &Path) -> Result<WorktreeObservation> {
     // `git status` may run repo-configured clean filters (`.gitattributes` `filter=<name>`
     // plus `filter.<name>.clean|process`), i.e. arbitrary commands. Discover every
     // configured filter driver (read-only, runs nothing) and blank it for this call.
-    let overrides = filter_neutralisers(path)?;
-    let mut status_args: Vec<&str> = Vec::new();
-    for o in &overrides {
-        status_args.push("-c");
-        status_args.push(o);
-    }
-    status_args.extend_from_slice(&[
+    let mut status_cmd = git_command(path);
+    neutralise_filters(&mut status_cmd, path)?;
+    let status_args = [
         "status",
         "--porcelain",
         "--untracked-files=all",
         "--ignore-submodules=dirty",
-    ]);
-    let status = run_git_ok(path, &status_args)?;
+    ];
+    let status = run_git_command(status_cmd, &status_args)?;
+    if !status.success() {
+        return Err(git_failure(&status_args, &status));
+    }
     let text = String::from_utf8_lossy(&status.stdout);
     let mut dirty = false;
     let mut untracked_count = 0usize;
@@ -854,32 +878,20 @@ pub fn main_worktree_path(repo: &Path) -> Result<std::path::PathBuf> {
     Ok(std::fs::canonicalize(&p).unwrap_or(p))
 }
 
-/// Hardened git command for `mu3 wt` operations (scrubbed `GIT_*`, hooks, fsmonitor & filter
-/// drivers disabled).
+/// Hardened git command for `mu3 wt` operations (scrubbed `GIT_*`; replace refs, grafts, hooks,
+/// fsmonitor & filter drivers disabled). Unlike [`git_command`] it may take locks and lazily
+/// fetch objects, which a checkout in a partial clone needs.
 fn git_wt_command(repo: &Path) -> Result<Command> {
-    let mut cmd = Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("GIT_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd.env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
-    cmd.arg("-c")
-        .arg("core.fsmonitor=")
-        .arg("-c")
-        .arg("core.hooksPath=/dev/null");
+    let mut cmd = hardened_git(repo);
     // Neutralize repo-configured filter.<name>.clean|process drivers so git's internal
     // cleanliness check during `worktree remove` cannot execute arbitrary commands.
-    for o in filter_neutralisers(repo)? {
-        cmd.arg("-c").arg(o);
-    }
-    cmd.arg("-C").arg(repo);
+    neutralise_filters(&mut cmd, repo)?;
     Ok(cmd)
 }
 
 /// Create a detached worktree at `path` checked out to `base_ref`, then observe it.
 pub fn worktree_add(repo: &Path, path: &Path, base_ref: &str) -> Result<WorktreeObservation> {
-    validate_rev_arg(base_ref, "base_ref")?;
+    validate_rev_arg("base_ref", base_ref)?;
     if path.exists() {
         return Err(Mu3Error::GuardRefused {
             code: "WORKTREE_EXISTS",

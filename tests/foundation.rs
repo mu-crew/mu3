@@ -1,5 +1,6 @@
 use mu3::db::{open_db, query_readonly_sql, SCHEMA_VERSION};
 use mu3::error::Mu3Error;
+use serde_json::json;
 use tempfile::tempdir;
 
 #[test]
@@ -213,4 +214,23 @@ fn readonly_sql_rejects_multiple_statements_and_allows_recursive_cte() {
     assert_eq!(dup.rows[0]["kind"], 1);
     assert_eq!(dup.rows[0]["kind_2"], 2);
     assert_eq!(dup.rows[0]["kind_3"], 3);
+
+    // A suffix never takes the real name of another column, whichever comes first.
+    for (sql, expected) in [
+        (
+            "SELECT 1 AS kind, 2 AS kind, 3 AS kind_2",
+            json!({ "kind": 1, "kind_3": 2, "kind_2": 3 }),
+        ),
+        (
+            "SELECT 1 AS kind_2, 2 AS kind, 3 AS kind, 4 AS kind",
+            json!({ "kind_2": 1, "kind": 2, "kind_3": 3, "kind_4": 4 }),
+        ),
+        (
+            "SELECT 1 AS a, 2 AS a, 3 AS a_2, 4 AS a_2, 5 AS a_2_2",
+            json!({ "a": 1, "a_3": 2, "a_2": 3, "a_2_3": 4, "a_2_2": 5 }),
+        ),
+    ] {
+        let out = query_readonly_sql(&db_path, sql, false).unwrap();
+        assert_eq!(out.rows, [expected], "{sql}");
+    }
 }

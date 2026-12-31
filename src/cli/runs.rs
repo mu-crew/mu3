@@ -169,28 +169,9 @@ pub(crate) fn run_bind(ctx: &Ctx, a: &RunBindArgs) -> Result<Out> {
     let workspace = match &a.workspace_id {
         Some(id) => {
             let w = ops::workspace_get(conn, id)?;
-            if w.workstream_id != run.workstream_id {
-                return Err(guard(
-                    "CROSS_WORKSTREAM",
-                    format!("workspace {id} belongs to another workstream"),
-                    json!({ "workspace": id }),
-                ));
-            }
-            if w.state != WorkspaceState::Active {
-                return Err(guard(
-                    "WORKSPACE_NOT_ACTIVE",
-                    format!("workspace {id} is {}", w.state),
-                    json!({ "workspace": id, "state": w.state }),
-                ));
-            }
-            if let Some(existing) = &run.workspace_id {
-                if existing != id {
-                    return Err(guard(
-                        "RUN_WORKSPACE_CONFLICT",
-                        format!("run {} is already attached to workspace {existing}", run.id),
-                        json!({ "run": run.id, "workspace": existing }),
-                    ));
-                }
+            ops::require_workspace_active(&w, run.workstream_id)?;
+            if let Some(existing) = run.workspace_id.as_deref().filter(|e| e != id) {
+                return Err(ops::run_workspace_conflict(&run.id, existing));
             }
             Some(w)
         }
@@ -251,7 +232,10 @@ pub(crate) fn run_bind(ctx: &Ctx, a: &RunBindArgs) -> Result<Out> {
         external_run_id: a.external_run_id.as_deref(),
         external_thread_id: a.external_thread_id.as_deref(),
         session_ref: a.session_ref.as_deref(),
-        workspace_id: workspace.as_ref().map(|w| w.id.as_str()),
+        workspace_id: workspace
+            .as_ref()
+            .map(|w| w.id.as_str())
+            .or(run.workspace_id.as_deref()),
         worktree_path: worktree_path.as_deref(),
         branch: obs.as_ref().and_then(|o| o.branch.as_deref()),
         base_sha: base_to_set.as_deref(),
@@ -272,8 +256,18 @@ pub(crate) fn run_bind(ctx: &Ctx, a: &RunBindArgs) -> Result<Out> {
     )
 }
 
+/// `link.fetch` answered, but broke its contract: it moved the target ref, or did not leave the
+/// head at `refs/mu3/<run_id>`. Unlike an unreachable host, this must never be worked around.
+fn is_fetch_rejection(e: &Mu3Error) -> bool {
+    matches!(e.code(), "TARGET_REF_MOVED" | "FETCH_VERIFY_FAILED")
+}
+
 /// Ensure `head` exists in the workstream repo, collecting it through `link.fetch`
 /// when the run's host/workspace is plugin-backed.
+///
+/// A rejected fetch can still leave the commit in the object store, so a commit that is there but
+/// neither collected nor on the target is fetched (and verified) again. That fetch is allowed to
+/// fail for any other reason, because the commit may have arrived some other way.
 pub(crate) fn ensure_head_local(
     conn: &Connection,
     run: &Run,
@@ -281,10 +275,24 @@ pub(crate) fn ensure_head_local(
     head: &str,
 ) -> Result<()> {
     let repo = ws_repo(ws)?;
-    if git::commit_exists(&repo, head)? {
-        return Ok(());
+    let present = git::commit_exists(&repo, head)?;
+    if present {
+        let collected = git::resolve_ref(&repo, &fetch_ref(run))?;
+        if collected.as_deref() == Some(head)
+            || git::is_ancestor(&repo, head, &ws.target_ref).unwrap_or(false)
+        {
+            return Ok(());
+        }
     }
-    fetch_head(conn, run, ws, head).map(|_| ())
+    match fetch_head(conn, run, ws, head) {
+        Err(e) if !present || is_fetch_rejection(&e) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The only ref `link.fetch` may write for `run`.
+fn fetch_ref(run: &Run) -> String {
+    format!("refs/mu3/{}", run.id)
 }
 
 pub(crate) fn fetch_head(
@@ -327,7 +335,7 @@ pub(crate) fn fetch_head(
                 json!({ "run": run.id }),
             )
         })?;
-    let target = format!("refs/mu3/{}", run.id);
+    let target = fetch_ref(run);
     // The fetch may only write `refs/mu3/*`; a plugin that moves the target ref is refused.
     let target_before = git::resolve_ref(&repo, &ws.target_ref)?;
     let rep = plugin::link_fetch(
@@ -554,21 +562,19 @@ pub(crate) fn run_settle(ctx: &Ctx, a: &RunSettleArgs) -> Result<Out> {
         if let (Some(b), Some(h)) = (base.as_deref(), head.as_deref()) {
             let diff_repo = match &observed {
                 Some(o) if o.source == "git" => o.path.clone().map(PathBuf::from),
-                _ => {
-                    if let Err(e) = ensure_head_local(conn, &run, &ws, h) {
+                _ => match ensure_head_local(conn, &run, &ws, h) {
+                    Ok(()) => ws.repo.clone().map(PathBuf::from),
+                    Err(e) if is_fetch_rejection(&e) => return Err(e),
+                    Err(e) => {
                         diff_err = Some(e.to_string());
+                        None
                     }
-                    ws.repo.clone().map(PathBuf::from)
-                }
+                },
             };
             if let Some(repo) = diff_repo {
                 match git::has_non_empty_diff(&repo, b, h) {
                     Ok(v) => has_diff = Some(v),
-                    Err(e) => {
-                        if diff_err.is_none() {
-                            diff_err = Some(e.to_string());
-                        }
-                    }
+                    Err(e) => diff_err = Some(e.to_string()),
                 }
             }
         }
@@ -747,7 +753,16 @@ pub(crate) fn run_dispose(ctx: &Ctx, a: &RunDisposeArgs) -> Result<Out> {
             }
         }
     }
-    let r = ops::run_dispose(conn, &a.run_id, a.disposition, &a.reason, a.redispose)?;
+    // `judge_clean` only passes when the checkout is at `run.head_sha`.
+    let verified_head = run.head_sha.as_deref().filter(|_| !clean.is_null());
+    let r = ops::run_dispose(
+        conn,
+        &a.run_id,
+        a.disposition,
+        &a.reason,
+        a.redispose,
+        verified_head,
+    )?;
     let mut next = vec![];
     if r.disposition == Some(Disposition::Kept) {
         if let Some(u) = r

@@ -68,7 +68,9 @@ pub(crate) fn managed_wt_path(ctx: &Ctx, ws_name: &str, local_id: &str) -> Resul
 /// - `u` is `rejected` or `wontfix`, OR
 /// - `u.deliverable == Deliverable::None` and `u.status == Done`, OR
 /// - `observed_head` is already an ancestor of `ws.target_ref`, OR
-/// - `u`'s current run has a solid landing whose `source_sha` (or `landed_sha`) matches `observed_head`.
+/// - `u`'s current run has an `attested` landing whose `source_sha` is `observed_head`: the same
+///   patch is on the target as another commit. A `landed` row adds nothing, because the ancestor
+///   check above is the live version of it.
 pub(crate) fn unit_is_safely_removable(
     conn: &Connection,
     repo: &Path,
@@ -87,10 +89,7 @@ pub(crate) fn unit_is_safely_removable(
     }
     if let Some(cur_id) = u.current_run_id.as_deref() {
         if let Some(l) = ops::landing_latest(conn, u.id, Some(cur_id))? {
-            if l.rung.is_solid()
-                && (l.source_sha.as_deref() == Some(observed_head)
-                    || l.landed_sha.as_deref() == Some(observed_head))
-            {
+            if l.rung == LandingRung::Attested && l.source_sha.as_deref() == Some(observed_head) {
                 return Ok(true);
             }
         }
@@ -101,6 +100,7 @@ pub(crate) fn unit_is_safely_removable(
 pub(crate) fn wt_add(ctx: &Ctx, a: &WtAddArgs) -> Result<Out> {
     let conn = &ctx.conn;
     let ws = ops::ws_get(conn, &a.ws)?;
+    ops::require_ws_not_archived(&ws)?;
     let unit = ops::unit_get(conn, &a.ws, &a.local_id)?;
     let repo = ws_repo(&ws)?;
     let wt_path = match &a.dir {
@@ -140,6 +140,7 @@ pub(crate) fn wt_add(ctx: &Ctx, a: &WtAddArgs) -> Result<Out> {
 pub(crate) fn wt_rm(ctx: &Ctx, a: &WtRmArgs) -> Result<Out> {
     let conn = &ctx.conn;
     let ws = ops::ws_get(conn, &a.ws)?;
+    ops::require_ws_not_archived(&ws)?;
     let unit = ops::unit_get(conn, &a.ws, &a.local_id)?;
     let repo = ws_repo(&ws)?;
     if a.force && a.reason.as_deref().map(str::trim).unwrap_or("").is_empty() {
@@ -235,6 +236,9 @@ pub(crate) fn wt_rm(ctx: &Ctx, a: &WtRmArgs) -> Result<Out> {
 pub(crate) fn wt_prune(ctx: &Ctx, a: &WtPruneArgs) -> Result<Out> {
     let conn = &ctx.conn;
     let ws = ops::ws_get(conn, &a.ws)?;
+    if !a.dry_run {
+        ops::require_ws_not_archived(&ws)?;
+    }
     let repo = ws_repo(&ws)?;
     let main_wt = git::main_worktree_path(&repo).ok();
     let managed_root_raw = managed_wt_root(ctx, &ws.name)?;
@@ -242,8 +246,12 @@ pub(crate) fn wt_prune(ctx: &Ctx, a: &WtPruneArgs) -> Result<Out> {
     let units = ops::unit_list(conn, &ws.name, None)?;
     let runs = ops::run_worktrees(conn, ws.id)?;
 
-    // Collect every canonical path referenced by an in-flight run so we never delete an active tree.
-    let mut active_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    // Every canonical path used by an in-flight run of any workstream: never delete an active tree.
+    let active_paths: std::collections::HashSet<PathBuf> = ops::in_flight_worktrees(conn)?
+        .iter()
+        .filter_map(|p| abs_path(Path::new(p)).ok())
+        .map(|abs| std::fs::canonicalize(&abs).unwrap_or(abs))
+        .collect();
     // Map canonical path -> all units referencing it (via runs or managed dir).
     let mut owners: std::collections::HashMap<PathBuf, Vec<&Unit>> =
         std::collections::HashMap::new();
@@ -253,9 +261,6 @@ pub(crate) fn wt_prune(ctx: &Ctx, a: &WtPruneArgs) -> Result<Out> {
     for r in &runs {
         if let Ok(abs) = abs_path(Path::new(&r.worktree_path)) {
             let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
-            if r.status.is_blocking() {
-                active_paths.insert(canon.clone());
-            }
             if let Some(u) = r.unit_id.and_then(|id| unit_by_id.get(&id).copied()) {
                 let list = owners.entry(canon).or_default();
                 if !list.iter().any(|x| x.id == u.id) {

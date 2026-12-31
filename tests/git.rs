@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -6,7 +7,7 @@ use mu3::error::Mu3Error;
 use mu3::git::{
     commit_exists, default_target_ref, ensure_complete_repo, evaluate_landing, has_non_empty_diff,
     is_ancestor, is_valid_sha, observe_worktree, patch_id_of_range, resolve_ref,
-    validate_target_ref,
+    validate_target_ref, worktree_add,
 };
 use mu3::model::LandingRung;
 use tempfile::TempDir;
@@ -629,4 +630,80 @@ fn is_valid_sha_accepts_only_full_hex() {
     assert!(!is_valid_sha("refs/heads/main"));
     assert!(!is_valid_sha(&"g".repeat(40)));
     assert!(!is_valid_sha(""));
+}
+
+/// Appends raw bytes: `git config` could not be passed a non-UTF-8 driver name portably.
+fn append(path: &Path, parts: &[&[u8]]) {
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .unwrap();
+    f.write_all(&parts.concat()).unwrap();
+}
+
+#[test]
+fn filters_with_awkward_names_never_run() {
+    for name in [&b"a=b"[..], b"with.dot", b"caf\xe9"] {
+        let (t, d) = init_repo();
+        append(&d.join(".gitattributes"), &[b"*.txt filter=", name, b"\n"]);
+        git(&d, &["add", "."]);
+        commit_file(&d, "f.txt", &lines("f"), "c0");
+        let marker = t.path().join("MARKER");
+        let run = format!("touch {}; cat", marker.display());
+        append(
+            &d.join(".git/config"),
+            &[
+                b"[filter \"",
+                name,
+                b"\"]\n",
+                format!("clean = \"{run}\"\nsmudge = \"{run}\"\nrequired = true\n").as_bytes(),
+            ],
+        );
+        // An old mtime makes `git status` hash the file again, through the clean filter.
+        fs::File::options()
+            .write(true)
+            .open(d.join("f.txt"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let shown = String::from_utf8_lossy(name);
+        assert!(!observe_worktree(&d).unwrap().dirty, "{shown}");
+        assert!(!marker.exists(), "{shown}: clean filter was executed");
+
+        let wt = t.path().join("wt");
+        assert!(!worktree_add(&d, &wt, "main").unwrap().dirty, "{shown}");
+        assert!(!marker.exists(), "{shown}: smudge filter was executed");
+        assert_eq!(fs::read_to_string(wt.join("f.txt")).unwrap(), lines("f"));
+    }
+}
+
+#[test]
+fn worktree_add_checks_out_the_commit_it_reports() {
+    let (t, d) = init_repo();
+    let real = commit_file(&d, "f.txt", "real\n", "real");
+    git(&d, &["checkout", "-q", "--orphan", "other"]);
+    let fake = commit_file(&d, "f.txt", "fake\n", "fake");
+    git(&d, &["replace", &real, &fake]);
+
+    let wt = t.path().join("wt");
+    let obs = worktree_add(&d, &wt, "main").unwrap();
+    assert_eq!(obs.head_sha, real);
+    assert!(!obs.dirty, "{:?}", obs.dirty_paths);
+    assert_eq!(fs::read_to_string(wt.join("f.txt")).unwrap(), "real\n");
+}
+
+#[test]
+fn worktree_add_validates_the_base_ref() {
+    let (t, d) = init_repo();
+    commit_file(&d, "f.txt", "x\n", "c0");
+    let wt = t.path().join("nested").join("wt");
+    for bad in ["", "-", "--no-checkout", "main ", "main\n"] {
+        let r = worktree_add(&d, &wt, bad);
+        assert!(
+            matches!(&r, Err(Mu3Error::InvalidInput(m)) if m.starts_with("base_ref ")),
+            "{bad:?}: {r:?}"
+        );
+    }
+    assert!(!wt.parent().unwrap().exists(), "nothing was created");
 }

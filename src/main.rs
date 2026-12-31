@@ -95,7 +95,10 @@ fn dispatch(cli: Cli) -> (Value, i32) {
         return envelope_of(execute(&ctx, &cli.cmd));
     };
 
-    let params = serde_json::to_value(&cli.cmd).unwrap_or(Value::Null);
+    // JSON cannot carry a non-UTF-8 path. Fall back to the `Debug` form, which escapes the raw
+    // bytes, so that different parameters never share a hash.
+    let params = serde_json::to_value(&cli.cmd)
+        .unwrap_or_else(|_| json!({ "debug": format!("{:?}", cli.cmd) }));
     let hash = ops::receipt_params_hash(&params);
     let _claim = match ops::receipt_claim(&ctx.conn, &rid, verb, &hash) {
         Ok(claim) => claim,

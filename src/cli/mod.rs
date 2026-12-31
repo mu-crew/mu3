@@ -15,6 +15,7 @@ pub(crate) mod wt;
 
 use std::cell::Cell;
 use std::io::Write as _;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use clap::{Arg, ArgAction, Command, CommandFactory};
@@ -62,14 +63,25 @@ pub(crate) fn guard(code: &'static str, message: impl Into<String>, details: Val
     }
 }
 
-pub(crate) fn emit(env: &Value) {
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{env}");
-    let _ = out.flush();
+/// Writes one envelope line straight to the descriptor: `std::io::Stdout` reports success when
+/// the descriptor is not writable (`EBADF`).
+fn emit(fd: impl AsFd, env: &Value) -> std::io::Result<()> {
+    let mut out = std::fs::File::from(fd.as_fd().try_clone_to_owned()?);
+    out.write_all(format!("{env}\n").as_bytes())
 }
 
+/// Emits the envelope and exits. Exit `0` promises that the caller got the envelope, so a failed
+/// write turns it into a failure, reported on stderr. A mutation is already committed by then,
+/// which is why the error carries the command's own exit code.
 pub(crate) fn finish(env: Value, code: i32) -> ! {
-    emit(&env);
+    if let Err(source) = emit(std::io::stdout(), &env) {
+        let err = Mu3Error::OutputFailed {
+            exit_code: code,
+            source,
+        };
+        let _ = emit(std::io::stderr(), &err_json(&err));
+        std::process::exit(if code == 0 { err.exit_code() } else { code });
+    }
     std::process::exit(code);
 }
 
@@ -195,23 +207,6 @@ pub(crate) fn recorded_attestation(
         .optional()?)
 }
 
-/// Live landing evaluation of `run` against the workstream's `target_ref`.
-pub(crate) fn eval_landing(
-    conn: &Connection,
-    ws: &Workstream,
-    run: &Run,
-    attestation: Option<(String, String)>,
-) -> Result<LandingCheck> {
-    let input = landing_inputs(conn, ws, run, attestation)?;
-    git::evaluate_landing(
-        &input.repo,
-        &ws.target_ref,
-        input.base,
-        input.head,
-        input.attestation_refs(),
-    )
-}
-
 struct LandingInputs<'a> {
     repo: PathBuf,
     base: &'a str,
@@ -220,6 +215,16 @@ struct LandingInputs<'a> {
 }
 
 impl LandingInputs<'_> {
+    fn evaluate(&self, target_ref: &str) -> Result<LandingCheck> {
+        git::evaluate_landing(
+            &self.repo,
+            target_ref,
+            self.base,
+            self.head,
+            self.attestation_refs(),
+        )
+    }
+
     fn attestation_refs(&self) -> Option<(&str, &str)> {
         self.attestation
             .as_ref()
@@ -258,7 +263,8 @@ fn landing_inputs<'a>(
 
 /// Closure body for `ops::unit_state` / `ops::ws_close`.
 pub(crate) fn live_solid(conn: &Connection, ws: &Workstream, run: &Run) -> Result<bool> {
-    Ok(eval_landing(conn, ws, run, None)?.rung.is_solid())
+    let check = landing_inputs(conn, ws, run, None)?.evaluate(&ws.target_ref)?;
+    Ok(check.rung.is_solid())
 }
 
 pub(crate) fn violations_refusal(what: &str, violations: &[Violation], extra: Value) -> Mu3Error {
