@@ -1,4 +1,4 @@
-use super::wt::{abs_path, managed_wt_path};
+use super::wt::{abs_path, lock_checkout, managed_wt_path};
 use super::*;
 
 // ===========================================================================
@@ -175,7 +175,10 @@ pub(crate) fn run_bind(ctx: &Ctx, a: &RunBindArgs) -> Result<Out> {
             }
             Some(w)
         }
-        None => None,
+        None => match &run.workspace_id {
+            Some(id) => Some(ops::workspace_get(conn, id)?),
+            None => None,
+        },
     };
 
     // Auto-carry `--worktree` on follow-up local `work` runs (or pick up a managed `mu3 wt add`
@@ -184,7 +187,6 @@ pub(crate) fn run_bind(ctx: &Ctx, a: &RunBindArgs) -> Result<Out> {
     let effective_worktree: Option<PathBuf> = if a.worktree.is_some() {
         a.worktree.clone()
     } else if workspace.is_none()
-        && run.workspace_id.is_none()
         && run.worktree_path.is_none()
         && run.kind == RunKind::Work
         && run.placement == Placement::Local
@@ -213,6 +215,20 @@ pub(crate) fn run_bind(ctx: &Ctx, a: &RunBindArgs) -> Result<Out> {
         None
     };
 
+    // Held until the run is recorded, so `wt rm` / `wt prune` cannot delete the checkout between
+    // its observation and the bind that marks it as in use.
+    let checkout = match &workspace {
+        Some(w) if w.plugin_name.is_some() => None,
+        Some(w) => Some(PathBuf::from(&w.path)),
+        None => effective_worktree
+            .clone()
+            .or_else(|| run.worktree_path.as_ref().map(PathBuf::from)),
+    };
+    let _lock = match &checkout {
+        Some(p) => lock_checkout(ctx, p)?,
+        None => None,
+    };
+
     // External observation first (outside any transaction).
     let obs = observe_run(
         conn,
@@ -232,10 +248,7 @@ pub(crate) fn run_bind(ctx: &Ctx, a: &RunBindArgs) -> Result<Out> {
         external_run_id: a.external_run_id.as_deref(),
         external_thread_id: a.external_thread_id.as_deref(),
         session_ref: a.session_ref.as_deref(),
-        workspace_id: workspace
-            .as_ref()
-            .map(|w| w.id.as_str())
-            .or(run.workspace_id.as_deref()),
+        workspace_id: workspace.as_ref().map(|w| w.id.as_str()),
         worktree_path: worktree_path.as_deref(),
         branch: obs.as_ref().and_then(|o| o.branch.as_deref()),
         base_sha: base_to_set.as_deref(),
@@ -265,9 +278,9 @@ fn is_fetch_rejection(e: &Mu3Error) -> bool {
 /// Ensure `head` exists in the workstream repo, collecting it through `link.fetch`
 /// when the run's host/workspace is plugin-backed.
 ///
-/// A rejected fetch can still leave the commit in the object store, so a commit that is there but
-/// neither collected nor on the target is fetched (and verified) again. That fetch is allowed to
-/// fail for any other reason, because the commit may have arrived some other way.
+/// A rejected fetch can still leave the commit in the object store, or even on the target, so a
+/// commit that is there but was not collected is fetched (and verified) again. That fetch is allowed
+/// to fail for any other reason, because the commit may have arrived some other way.
 pub(crate) fn ensure_head_local(
     conn: &Connection,
     run: &Run,
@@ -275,19 +288,53 @@ pub(crate) fn ensure_head_local(
     head: &str,
 ) -> Result<()> {
     let repo = ws_repo(ws)?;
+    require_target_restored(conn, run, ws, &repo)?;
     let present = git::commit_exists(&repo, head)?;
-    if present {
-        let collected = git::resolve_ref(&repo, &fetch_ref(run))?;
-        if collected.as_deref() == Some(head)
-            || git::is_ancestor(&repo, head, &ws.target_ref).unwrap_or(false)
-        {
-            return Ok(());
-        }
+    if present && git::resolve_ref(&repo, &fetch_ref(run))?.as_deref() == Some(head) {
+        return Ok(());
     }
     match fetch_head(conn, run, ws, head) {
         Err(e) if !present || is_fetch_rejection(&e) => Err(e),
         _ => Ok(()),
     }
+}
+
+/// Is `head` reachable from `tip`? `false` when either is missing.
+fn contains(repo: &Path, tip: Option<&str>, head: &str) -> bool {
+    tip.is_some_and(|t| git::is_ancestor(repo, head, t).unwrap_or(false))
+}
+
+/// Refuses while the target still contains the head that a rejected `link.fetch` put there: the
+/// next fetch would not move the target any more, and the head would pass for landed. Once the
+/// target was restored, the rejection is settled for good, so a real merge is never mistaken for it.
+fn require_target_restored(
+    conn: &Connection,
+    run: &Run,
+    ws: &Workstream,
+    repo: &Path,
+) -> Result<()> {
+    let Some(rejected) = ops::fetch_rejection(conn, run)? else {
+        return Ok(());
+    };
+    let now = git::resolve_ref(repo, &ws.target_ref)?;
+    if !contains(repo, now.as_deref(), &rejected.head) {
+        return ops::fetch_rejection_clear(conn, run);
+    }
+    Err(guard(
+        "TARGET_REF_MOVED",
+        format!(
+            "{} still contains {}, put there by a rejected link.fetch; restore it to {} first, or cancel this run and reserve another",
+            ws.target_ref,
+            rejected.head,
+            rejected.before.as_deref().unwrap_or("<missing>"),
+        ),
+        json!({
+            "target_ref": ws.target_ref,
+            "before": rejected.before,
+            "after": now,
+            "rejected_head": rejected.head,
+        }),
+    ))
 }
 
 /// The only ref `link.fetch` may write for `run`.
@@ -337,6 +384,7 @@ pub(crate) fn fetch_head(
         })?;
     let target = fetch_ref(run);
     // The fetch may only write `refs/mu3/*`; a plugin that moves the target ref is refused.
+    require_target_restored(conn, run, ws, &repo)?;
     let target_before = git::resolve_ref(&repo, &ws.target_ref)?;
     let rep = plugin::link_fetch(
         conn,
@@ -347,18 +395,29 @@ pub(crate) fn fetch_head(
         head,
         &target,
         head,
-    )?;
+    );
+    // Even a failed call may have moved the target.
     let target_after = git::resolve_ref(&repo, &ws.target_ref)?;
     if target_before != target_after {
+        // Remember a move that made `head` look landed. Any other move cannot vouch for it, and may
+        // be someone else's concurrent update of the target.
+        let recorded = if contains(&repo, target_after.as_deref(), head)
+            && !contains(&repo, target_before.as_deref(), head)
+        {
+            ops::fetch_rejection_record(conn, run, head, target_before.as_deref())
+        } else {
+            Ok(())
+        };
         return Err(guard(
             "TARGET_REF_MOVED",
             format!(
                 "link.fetch moved {} ({target_before:?} -> {target_after:?}); refusing",
                 ws.target_ref
             ),
-            json!({ "target_ref": ws.target_ref, "before": target_before, "after": target_after }),
+            json!({ "target_ref": ws.target_ref, "before": target_before, "after": target_after, "record_error": recorded.err().map(|e| e.to_string()) }),
         ));
     }
+    let rep = rep?;
     let local = git::resolve_ref(&repo, &target)?;
     if rep.fetched_sha != head || local.as_deref() != Some(head) {
         return Err(guard(

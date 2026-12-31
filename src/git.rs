@@ -459,10 +459,12 @@ pub fn patch_id_of_range(repo: &Path, from_sha: &str, to_sha: &str) -> Result<Op
 // Worktree observation
 // ---------------------------------------------------------------------------
 
-/// Disable every `filter.<name>.{clean,smudge,process}` driver configured at `path` for `cmd`.
+/// Disable every `filter.<name>.{clean,smudge,process}` driver configured at `path` for `cmd`,
+/// which must not have a subcommand yet.
 ///
-/// The overrides go through `GIT_CONFIG_COUNT`, which takes keys and values separately: `-c`
-/// splits its argument at the first `=`, so it cannot address a driver named e.g. `a=b`.
+/// `-c` splits its argument at the first `=`, so it cannot address a driver named e.g. `a=b`. Those
+/// go through `GIT_CONFIG_COUNT`, which takes keys and values separately. Git before 2.31 ignores
+/// that variable, and would run the driver, so there it is an error.
 fn neutralise_filters(cmd: &mut Command, path: &Path) -> Result<()> {
     let args = [
         "config",
@@ -500,13 +502,39 @@ fn neutralise_filters(cmd: &mut Command, path: &Path) -> Result<()> {
             let mut key = OsString::from_vec(driver.to_vec());
             key.push(".");
             key.push(var);
-            cmd.env(format!("GIT_CONFIG_KEY_{count}"), key)
-                .env(format!("GIT_CONFIG_VALUE_{count}"), value);
-            count += 1;
+            if driver.contains(&b'=') {
+                cmd.env(format!("GIT_CONFIG_KEY_{count}"), key)
+                    .env(format!("GIT_CONFIG_VALUE_{count}"), value);
+                count += 1;
+            } else {
+                key.push("=");
+                key.push(value);
+                cmd.arg("-c").arg(key);
+            }
         }
     }
-    cmd.env("GIT_CONFIG_COUNT", count.to_string());
+    if count > 0 {
+        let version = git_version()?;
+        if !supports_config_env(&version) {
+            return Err(guard(
+                "GIT_TOO_OLD",
+                format!(
+                    "{version} cannot disable a filter driver whose name contains '='; use Git 2.31 or newer"
+                ),
+                path,
+            ));
+        }
+        cmd.env("GIT_CONFIG_COUNT", count.to_string());
+    }
     Ok(())
+}
+
+/// Does the Git that printed `version` (`git version 2.39.5 (Apple Git-154)`) read
+/// `GIT_CONFIG_COUNT`, i.e. is it 2.31 or newer? An unreadable version counts as too old.
+fn supports_config_env(version: &str) -> bool {
+    let number = version.strip_prefix("git version ").unwrap_or("");
+    let mut parts = number.split('.').map_while(|p| p.parse::<u32>().ok());
+    (parts.next(), parts.next()) >= (Some(2), Some(31))
 }
 
 /// Observe HEAD / branch / cleanliness of the worktree at `path`.

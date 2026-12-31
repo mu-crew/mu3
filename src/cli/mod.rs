@@ -72,7 +72,8 @@ fn emit(fd: impl AsFd, env: &Value) -> std::io::Result<()> {
 
 /// Emits the envelope and exits. Exit `0` promises that the caller got the envelope, so a failed
 /// write turns it into a failure, reported on stderr. A mutation is already committed by then,
-/// which is why the error carries the command's own exit code.
+/// which is why the error carries the command's own exit code. A stdout that was closed at startup
+/// goes unnoticed: the Rust runtime has replaced it with `/dev/null` by now.
 pub(crate) fn finish(env: Value, code: i32) -> ! {
     if let Err(source) = emit(std::io::stdout(), &env) {
         let err = Mu3Error::OutputFailed {

@@ -604,6 +604,69 @@ pub fn run_reobserve(
     Ok((updated, prev))
 }
 
+/// A `link.fetch` that put the run's head on the target ref instead of only at `refs/mu3/<run_id>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchRejection {
+    pub head: String,
+    /// Where the target ref was before that fetch.
+    pub before: Option<String>,
+}
+
+/// The run's last rejected fetch, unless it was cleared since.
+pub fn fetch_rejection(conn: &Connection, run: &Run) -> Result<Option<FetchRejection>> {
+    let meta: Option<String> = conn
+        .query_row(
+            "SELECT meta_json FROM events
+             WHERE workstream_id = ?1 AND run_id = ?2 AND kind = 'mutation'
+               AND json_extract(meta_json, '$.op') IN ('fetch_rejected', 'fetch_rejection_cleared')
+             ORDER BY seq DESC LIMIT 1",
+            params![run.workstream_id, run.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let meta = meta.map(|m| parse_json(&m)).unwrap_or_default();
+    let text = |key: &str| meta[key].as_str().map(str::to_string);
+    Ok(text("head").map(|head| FetchRejection {
+        head,
+        before: text("before"),
+    }))
+}
+
+pub fn fetch_rejection_record(
+    conn: &Connection,
+    run: &Run,
+    head: &str,
+    before: Option<&str>,
+) -> Result<()> {
+    log_mutation(
+        conn,
+        run.workstream_id,
+        run.unit_id,
+        Some(&run.id),
+        &format!(
+            "link.fetch of run {} put {head} on the target ref; rejected",
+            run.id
+        ),
+        json!({ "op": "fetch_rejected", "head": head, "before": before }),
+    )?;
+    Ok(())
+}
+
+pub fn fetch_rejection_clear(conn: &Connection, run: &Run) -> Result<()> {
+    log_mutation(
+        conn,
+        run.workstream_id,
+        run.unit_id,
+        Some(&run.id),
+        &format!(
+            "target ref restored after the rejected link.fetch of run {}",
+            run.id
+        ),
+        json!({ "op": "fetch_rejection_cleared" }),
+    )?;
+    Ok(())
+}
+
 /// Records a disposition for a `work|explore` run.
 ///
 /// Keeping or deferring a `work` run of a code unit needs the worktree checks (`WORKTREE_GONE`,

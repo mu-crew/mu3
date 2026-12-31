@@ -3972,6 +3972,81 @@ fn refused_close_rolls_back_its_landing() {
 }
 
 #[test]
+fn failed_landing_insert_rolls_back_the_close() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    let (_, head) = settled_work(&e, &repo, "w", "work");
+    git(&repo, &["merge", "--ff-only", &head]);
+
+    // Fires only when the landing is inserted after the unit was updated, on the same connection
+    // or after that update was committed.
+    let db = rusqlite::Connection::open(&e.db).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_landing BEFORE INSERT ON landings
+         WHEN (SELECT status FROM units WHERE id = NEW.unit_id) = 'done'
+         BEGIN SELECT RAISE(ABORT, 'landing refused by trigger'); END;",
+    )
+    .unwrap();
+    let args = ["land", "check", "--ws", "w", "work", "--close"];
+    let r = refused(&e, &args, 1, "DB_ERROR");
+    assert!(r.raw.contains("landing refused by trigger"), "{}", r.raw);
+    let unit = ok(&e, &["unit", "get", "--ws", "w", "work"]);
+    assert_eq!(unit.data()["unit"]["status"], "open", "{}", unit.raw);
+    assert_eq!(landing_count(&e), 0);
+
+    db.execute_batch("DROP TRIGGER no_landing").unwrap();
+    assert_eq!(ok(&e, &args).data()["closed"], true);
+    assert_eq!(landing_count(&e), 1);
+}
+
+#[test]
+fn land_check_close_refuses_a_landing_of_another_run() {
+    // The unit moves to a second run, which landed as well, while the first one is verified.
+    for already_done in [false, true] {
+        let e = env();
+        let repo = init_repo(&e);
+        ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+        let (first, head) = settled_work(&e, &repo, "w", "work");
+        let wt = add_worktree(&e, &repo, "second", "second");
+        let r = ok(&e, &["run", "reserve", "--ws", "w", "--unit", "work"]);
+        let second = str_of(&r.data()["run"]["id"]);
+        ok(&e, &["run", "bind", &second, "--worktree", s(&wt)]);
+        let other = commit_file(&wt, "second.txt", "second");
+        git(&repo, &["merge", "--ff-only", &head]);
+        git(&repo, &["merge", "--no-ff", "-m", "both", &other]);
+
+        let settle = format!("$MU3 run settle {second} --status done");
+        let race = if already_done {
+            ok(
+                &e,
+                &[
+                    "unit", "state", "--ws", "w", "work", "done", "--force", "--reason", "r",
+                ],
+            );
+            format!(
+                "$MU3 unit state --ws w work active && {settle} && $MU3 unit state --ws w work done"
+            )
+        } else {
+            settle
+        };
+        let args = ["land", "check", "--ws", "w", "work", "--close"];
+        let r = run_with_race(&e, "rev-parse --revs-only", &race, &args);
+        assert_eq!(r.err_code(), "CURRENT_RUN_CHANGED", "{}", r.raw);
+        let details = &r.json["error"]["details"];
+        assert_eq!(details["verified_run"], first.as_str());
+        assert_eq!(details["current_run"], second.as_str());
+        assert_eq!(landing_count(&e), 0);
+        let unit = ok(&e, &["unit", "get", "--ws", "w", "work"]);
+        let expected = if already_done { "done" } else { "open" };
+        assert_eq!(unit.data()["unit"]["status"], expected);
+
+        let r = ok(&e, &args);
+        assert_eq!(r.data()["landing"]["run_id"], second.as_str());
+    }
+}
+
+#[test]
 fn land_record_refuses_a_head_that_moved_while_it_verified() {
     let e = env();
     let repo = init_repo(&e);
@@ -4083,6 +4158,206 @@ fn wt_rm_only_trusts_a_verified_landing() {
     assert!(!e.root.join("squashed").exists());
 }
 
+/// `wt add` + a settled run with one commit, in the managed directory of a new unit.
+fn settled_managed_work(e: &Env, ws: &str, unit: &str) -> (PathBuf, String, String) {
+    ok(e, &["unit", "add", "--ws", ws, unit, unit]);
+    let r = ok(e, &["wt", "add", "--ws", ws, unit]);
+    let wt = PathBuf::from(str_of(&r.data()["worktree_path"]));
+    let r = ok(e, &["run", "reserve", "--ws", ws, "--unit", unit]);
+    let run = str_of(&r.data()["run"]["id"]);
+    ok(e, &["run", "bind", &run]);
+    let head = commit_file(&wt, &format!("{unit}.txt"), unit);
+    ok(e, &["run", "settle", &run, "--status", "done"]);
+    (wt, run, head)
+}
+
+#[test]
+fn wt_removal_verifies_attested_rows_again() {
+    let e = env();
+    let repo = init_repo(&e);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    let (wt, run, head) = settled_managed_work(&e, "w", "work");
+    let unrelated = commit_file(&repo, "unrelated.txt", "unrelated");
+    let rm = ["wt", "rm", "--ws", "w", "work"];
+    let prune = ["wt", "prune", "--ws", "w"];
+    let assert_kept = |why: &str| {
+        refused(&e, &rm, 2, "WORKTREE_UNLANDED");
+        let r = ok(&e, &prune);
+        assert_eq!(r.data()["skipped"][0]["reason"], "unlanded", "{why}");
+        assert!(wt.is_dir(), "{why}");
+    };
+
+    // Rows as an older version may have left them: for this very head, but proving nothing.
+    let db = rusqlite::Connection::open(&e.db).unwrap();
+    let attest = |landed: Option<(&str, &str)>| {
+        db.execute(
+            "INSERT INTO landings (workstream_id, unit_id, run_id, target_ref, base_sha, source_sha,
+                                   landed_base_sha, landed_sha, rung, verified_at)
+             SELECT workstream_id, unit_id, id, 'refs/heads/main', base_sha, head_sha, ?2, ?3,
+                    'attested', '2026-01-01T00:00:00.000Z' FROM runs WHERE id = ?1",
+            rusqlite::params![run, landed.map(|l| l.0), landed.map(|l| l.1)],
+        )
+        .unwrap();
+    };
+    attest(None);
+    assert_kept("no attestation");
+    attest(Some((&base, &unrelated)));
+    assert_kept("a different patch");
+    attest(Some((&base, &head)));
+    assert_kept("not on the target");
+
+    // A real attestation stops counting when the target is rewound.
+    git(&repo, &["cherry-pick", &head]);
+    let landed = git(&repo, &["rev-parse", "HEAD"]);
+    ok(
+        &e,
+        &[
+            "land",
+            "record",
+            "--ws",
+            "w",
+            "work",
+            "--landed-sha",
+            &landed,
+            "--landed-base-sha",
+            &unrelated,
+        ],
+    );
+    git(&repo, &["reset", "-q", "--hard", &unrelated]);
+    assert_kept("rewound target");
+    git(&repo, &["reset", "-q", "--hard", &landed]);
+    let r = ok(&e, &prune);
+    assert_eq!(r.data()["removed"].as_array().unwrap().len(), 1);
+    assert!(!wt.exists());
+}
+
+#[test]
+fn wt_prune_sees_changes_made_while_it_runs() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    let mut paths = vec![];
+    for unit in ["a", "bound", "reopened"] {
+        ok(&e, &["unit", "add", "--ws", "w", unit, unit]);
+        let r = ok(&e, &["wt", "add", "--ws", "w", unit]);
+        paths.push(PathBuf::from(str_of(&r.data()["worktree_path"])));
+    }
+    commit_file(&paths[2], "work.txt", "work");
+    ok(
+        &e,
+        &[
+            "unit", "state", "--ws", "w", "reopened", "rejected", "--reason", "r",
+        ],
+    );
+    let r = ok(&e, &["run", "reserve", "--ws", "w", "--unit", "bound"]);
+    let run = str_of(&r.data()["run"]["id"]);
+
+    // While `a` is checked, the second checkout is bound and the third one is wanted again.
+    let r = run_with_race(
+        &e,
+        "status --porcelain",
+        &format!("$MU3 run bind {run} && $MU3 unit state --ws w reopened active"),
+        &["wt", "prune", "--ws", "w"],
+    );
+    assert_eq!(r.code, 0, "{}", r.raw);
+    let skipped: Vec<(&str, &str)> = r.data()["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["unit"].as_str().unwrap(), s["reason"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [("bound", "in_flight_run"), ("reopened", "unlanded")]
+    );
+    assert!(!paths[0].exists());
+    assert!(paths[1].is_dir() && paths[2].is_dir());
+}
+
+#[test]
+fn wt_removal_and_run_bind_exclude_each_other() {
+    for verb in [
+        &["wt", "prune", "--ws", "w"][..],
+        &["wt", "rm", "--ws", "w", "u"],
+    ] {
+        let e = env();
+        let repo = init_repo(&e);
+        ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+        ok(&e, &["unit", "add", "--ws", "w", "u", "u"]);
+        let r = ok(&e, &["wt", "add", "--ws", "w", "u"]);
+        let wt = PathBuf::from(str_of(&r.data()["worktree_path"]));
+        let r = ok(&e, &["run", "reserve", "--ws", "w", "--unit", "u"]);
+        let run = str_of(&r.data()["run"]["id"]);
+
+        // The bind starts after the checkout was found unused. The pause lets it finish, unless it
+        // has to wait for the removal.
+        let bound = e.root.join("bound.json");
+        let r = run_with_race(
+            &e,
+            "status --porcelain",
+            &format!(
+                "($MU3 run bind {run} --worktree '{}' >'{out}.tmp' 2>&1; mv '{out}.tmp' '{out}') & sleep 1",
+                wt.display(),
+                out = bound.display()
+            ),
+            verb,
+        );
+        assert_eq!(r.code, 0, "{}", r.raw);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !bound.exists() {
+            assert!(std::time::Instant::now() < deadline, "the bind never ended");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let bound = fs::read_to_string(&bound).unwrap();
+        assert!(bound.contains("WORKTREE_GONE"), "{verb:?}: {bound}");
+        assert!(!wt.exists());
+        let runs = ok(&e, &["run", "list", "--ws", "w"]);
+        assert_eq!(runs.data()["runs"][0]["status"], "reserved");
+    }
+}
+
+#[test]
+fn filters_never_run_on_git_without_config_env() {
+    // Git before 2.31 ignores GIT_CONFIG_COUNT.
+    let old_git = r#"
+case "$*" in *--version*) echo "git version 2.30.9"; exit 0 ;; esac
+unset GIT_CONFIG_COUNT
+exec "$MU3_TEST_REAL_GIT" "$@""#;
+    for (name, supported) in [("plain", true), ("a=b", false)] {
+        let e = env();
+        let repo = init_repo(&e);
+        let marker = e.root.join("MARKER");
+        fs::write(
+            repo.join(".gitattributes"),
+            format!("*.txt filter={name}\n"),
+        )
+        .unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "attributes"]);
+        let mut config = fs::OpenOptions::new()
+            .append(true)
+            .open(repo.join(".git/config"))
+            .unwrap();
+        writeln!(
+            config,
+            "[filter \"{name}\"]\nsmudge = \"touch {}; cat\"\nrequired = true",
+            marker.display()
+        )
+        .unwrap();
+        ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+        ok(&e, &["unit", "add", "--ws", "w", "u", "u"]);
+
+        let add = ["wt", "add", "--ws", "w", "u"];
+        let (r, _) = run_with_git_wrapper(&e, None, old_git, &add);
+        assert_eq!(r.code == 0, supported, "{name}: {}", r.raw);
+        if !supported {
+            assert_eq!(r.err_code(), "GIT_TOO_OLD", "{}", r.raw);
+        }
+        assert!(!marker.exists(), "{name}: the smudge filter was executed");
+    }
+}
+
 #[test]
 fn wt_verbs_leave_git_alone_on_an_archived_workstream() {
     let e = env();
@@ -4166,10 +4441,13 @@ fn run_settle_refuses_a_rejected_link_fetch() {
     printf '{{"jsonrpc":"2.0","id":%s,"result":{{"head_sha":"{head}","branch":"main","detached":false,"dirty":false,"untracked_count":0}}}}\n' "$id" ;;
   *'"method":"link.fetch"'*)
     git -C "{repo}" fetch -q "{remote}" main 2>/dev/null
+    ref=$(printf '%s' "$line" | sed -n 's/.*"target_ref":"\([^"]*\)".*/\1/p')
     case "$(cat "{mode}")" in
       none) ;;
       target) git -C "{repo}" update-ref refs/heads/main {head} ;;
-      good) git -C "{repo}" update-ref "$(printf '%s' "$line" | sed -n 's/.*"target_ref":"\([^"]*\)".*/\1/p')" {head} ;;
+      crash) git -C "{repo}" update-ref refs/heads/main {head}; exit 1 ;;
+      both) git -C "{repo}" update-ref refs/heads/main {head}; git -C "{repo}" update-ref "$ref" {head} ;;
+      good) git -C "{repo}" update-ref "$ref" {head} ;;
     esac
     printf '{{"jsonrpc":"2.0","id":%s,"result":{{"fetched_sha":"{head}"}}}}\n' "$id" ;;"#,
         remote = remote.display(),
@@ -4226,9 +4504,21 @@ fn run_settle_refuses_a_rejected_link_fetch() {
     git(&repo, &["cat-file", "-e", &head]);
     refused(&e, &settle, 2, "FETCH_VERIFY_FAILED");
 
-    fs::write(&mode, "target").unwrap();
-    refused(&e, &settle, 2, "TARGET_REF_MOVED");
-    git(&repo, &["update-ref", "refs/heads/main", &base]);
+    // While main is still where a rejected fetch put it, no retry may settle: the head only looks
+    // landed. A well-behaved fetch, or a head at refs/mu3/<run_id>, does not change that.
+    for bad in ["target", "crash", "both"] {
+        fs::write(&mode, bad).unwrap();
+        refused(&e, &settle, 2, "TARGET_REF_MOVED");
+        assert_eq!(git(&repo, &["rev-parse", "main"]), head);
+        for retry in [bad, "good"] {
+            fs::write(&mode, retry).unwrap();
+            let r = refused(&e, &settle, 2, "TARGET_REF_MOVED");
+            assert_eq!(r.json["error"]["details"]["before"], base.as_str());
+            refused(&e, &["run", "fetch", &run], 2, "RUN_SHAS_MISSING");
+        }
+        git(&repo, &["update-ref", "refs/heads/main", &base]);
+    }
+    git(&repo, &["update-ref", "-d", &format!("refs/mu3/{run}")]);
     let runs = ok(&e, &["run", "list", "--ws", "w"]);
     assert_eq!(runs.data()["runs"][0]["status"], "reserved");
 
@@ -4237,6 +4527,11 @@ fn run_settle_refuses_a_rejected_link_fetch() {
     assert_eq!(r.data()["run"]["head_sha"], head.as_str());
     let collected = format!("refs/mu3/{run}");
     assert_eq!(git(&repo, &["rev-parse", &collected]), head);
+
+    // The old rejection does not taint the real merge.
+    git(&repo, &["update-ref", "refs/heads/main", &head]);
+    ok(&e, &["run", "fetch", &run]);
+    ok(&e, &["land", "check", "--ws", "w", "u", "--close"]);
 }
 
 #[test]

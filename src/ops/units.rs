@@ -680,8 +680,17 @@ where
     }
     // `--dry-run` on an already-done unit still evaluates the Close Guard below.
     if from == target && !(target == UnitStatus::Done && opts.dry_run) {
-        let landing = landing.map(|l| landing_record(conn, l)).transpose()?;
-        return Ok((unchanged(unit, opts.dry_run), landing));
+        let Some(input) = landing else {
+            return Ok((unchanged(unit, opts.dry_run), None));
+        };
+        let tx = begin(conn)?;
+        let unit = unit_by_id(&tx, unit.id)?;
+        if unit.status != target {
+            return Err(stale_guard());
+        }
+        let landing = landing_insert_current(&tx, &unit, input)?;
+        tx.commit()?;
+        return Ok((unchanged(unit, opts.dry_run), Some(landing)));
     }
 
     if target != UnitStatus::Done {
@@ -801,7 +810,9 @@ where
         "UPDATE units SET status = 'done', updated_at = ?2 WHERE id = ?1",
         params![unit.id, now_utc()],
     )?;
-    let landing = landing.map(|l| landing_insert(&tx, l)).transpose()?;
+    let landing = landing
+        .map(|l| landing_insert_current(&tx, &unit, l))
+        .transpose()?;
     let unit = unit_by_id(&tx, unit.id)?;
     tx.commit()?;
     let outcome = UnitStateOutcome {
@@ -814,6 +825,30 @@ where
         violations: final_v,
     };
     Ok((outcome, landing))
+}
+
+/// Records `landing` with the `done` state of `unit`, which it must prove: the unit may have moved
+/// to another run since the landing was verified.
+fn landing_insert_current(
+    tx: &Transaction<'_>,
+    unit: &Unit,
+    landing: &LandingInput<'_>,
+) -> Result<Landing> {
+    if unit.current_run_id.as_deref() != Some(landing.run_id) {
+        return Err(refuse(
+            "CURRENT_RUN_CHANGED",
+            format!(
+                "the current run of unit '{}' is no longer {}; re-run `land check`",
+                unit.local_id, landing.run_id
+            ),
+            json!({
+                "unit": unit.local_id,
+                "verified_run": landing.run_id,
+                "current_run": unit.current_run_id,
+            }),
+        ));
+    }
+    landing_insert(tx, landing)
 }
 
 /// The outcome of a transition that wrote nothing.
