@@ -8,7 +8,8 @@ use super::*;
 pub struct LandingInput<'a> {
     pub run_id: &'a str,
     pub rung: LandingRung,
-    /// Defaults to the run's `base_sha` / `head_sha` when `None`.
+    /// The SHAs the rung was verified for. A `source_sha` that is no longer the run's `head_sha`
+    /// is refused. Defaults to the run's `base_sha` / `head_sha` when `None`.
     pub base_sha: Option<&'a str>,
     pub source_sha: Option<&'a str>,
     pub landed_base_sha: Option<&'a str>,
@@ -19,7 +20,14 @@ pub struct LandingInput<'a> {
 /// `target_ref` is always the workstream's fixed `target_ref`.
 pub fn landing_record(conn: &Connection, input: &LandingInput<'_>) -> Result<Landing> {
     let tx = begin(conn)?;
-    let run = require_run(&tx, input.run_id)?;
+    let landing = landing_insert(&tx, input)?;
+    tx.commit()?;
+    Ok(landing)
+}
+
+/// [`landing_record`] inside the caller's transaction.
+pub(super) fn landing_insert(tx: &Transaction<'_>, input: &LandingInput<'_>) -> Result<Landing> {
+    let run = require_run(tx, input.run_id)?;
     let Some(unit_id) = run.unit_id else {
         return Err(refuse(
             "RUN_NOT_ON_UNIT",
@@ -27,7 +35,7 @@ pub fn landing_record(conn: &Connection, input: &LandingInput<'_>) -> Result<Lan
             json!({ "run": run.id }),
         ));
     };
-    let ws = ws_by_id(&tx, run.workstream_id)?;
+    let ws = ws_by_id(tx, run.workstream_id)?;
     if let Some(expected_source) = input.source_sha {
         if let Some(actual_head) = run.head_sha.as_deref() {
             if actual_head != expected_source {
@@ -51,14 +59,13 @@ pub fn landing_record(conn: &Connection, input: &LandingInput<'_>) -> Result<Lan
         .source_sha
         .map(str::to_string)
         .or(run.head_sha.clone());
-    if let Some(prev) = landing_latest(&tx, unit_id, Some(&run.id))? {
+    if let Some(prev) = landing_latest(tx, unit_id, Some(&run.id))? {
         if prev.rung == input.rung
             && prev.target_ref == ws.target_ref
             && prev.source_sha == resolved_source
             && prev.landed_base_sha.as_deref() == input.landed_base_sha
             && prev.landed_sha.as_deref() == input.landed_sha
         {
-            tx.commit()?;
             return Ok(prev);
         }
     }
@@ -78,13 +85,11 @@ pub fn landing_record(conn: &Connection, input: &LandingInput<'_>) -> Result<Lan
             now_utc()
         ],
     )?;
-    let landing = tx.query_row(
+    Ok(tx.query_row(
         &format!("SELECT {LANDING_COLS} FROM landings WHERE id = ?1"),
         [tx.last_insert_rowid()],
         landing_row,
-    )?;
-    tx.commit()?;
-    Ok(landing)
+    )?)
 }
 
 /// Most recent landing for a unit, optionally restricted to one run.

@@ -3017,14 +3017,11 @@ fn audit_regressions_wt_reobserve_land_stats_and_doctor() {
     );
 
     // f13: option injection via --from=--no-checkout refused.
-    let inj = run_bin(
+    refused(
         &e,
         &["wt", "add", "--ws", "ar", "u1", "--from=--no-checkout"],
-    );
-    assert_ne!(
-        inj.code, 0,
-        "expected --from=--no-checkout refusal: {}",
-        inj.raw
+        1,
+        "INVALID_INPUT",
     );
 
     // f1 + f5: wt add --dir with custom path doesn't promise auto-pickup.
@@ -3902,4 +3899,902 @@ fn concurrent_workspace_prepare_claims_request_id_once() {
         ],
     );
     assert_eq!(r.data()["rows"][0]["n"], 1);
+}
+
+// ---------------------------------------------------------------------------
+// Audit regressions
+// ---------------------------------------------------------------------------
+
+/// Runs `args` while something else happens in the middle: the first git call whose arguments
+/// contain `after` is followed by the shell snippet `then`, where `$MU3` is `mu3 --db <db>`.
+fn run_with_race(e: &Env, after: &str, then: &str, args: &[&str]) -> Res {
+    let fired = e.root.join("fired");
+    let body = format!(
+        r#"
+"$MU3_TEST_REAL_GIT" "$@"; code=$?
+case "$*" in *"{after}"*)
+    if mkdir "{fired}" 2>/dev/null; then
+        PATH="$(dirname "$MU3_TEST_REAL_GIT"):$PATH"
+        MU3="{mu3} --db {db}"
+        ({then}) >"{fired}/log" 2>&1 || exit 99
+    fi ;;
+esac
+exit $code"#,
+        fired = fired.display(),
+        mu3 = env!("CARGO_BIN_EXE_mu3"),
+        db = e.db.display(),
+    );
+    let (r, _) = run_with_git_wrapper(e, None, &body, args);
+    let log = fs::read_to_string(fired.join("log")).expect("the race never fired");
+    assert!(!log.contains(r#""ok":false"#), "the race failed: {log}");
+    r
+}
+
+fn landing_count(e: &Env) -> i64 {
+    let r = ok(e, &["sql", "SELECT COUNT(*) AS n FROM landings"]);
+    r.data()["rows"][0]["n"].as_i64().unwrap()
+}
+
+#[test]
+fn refused_close_rolls_back_its_landing() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    let (_, head) = settled_work(&e, &repo, "w", "work");
+    ok(&e, &["unit", "add", "--ws", "w", "late", "Late blocker"]);
+    git(&repo, &["merge", "--ff-only", &head]);
+
+    // The blocker appears during the last ref lookup of the dry run, after its database checks.
+    let args = ["land", "check", "--ws", "w", "work", "--close"];
+    let r = run_with_race(
+        &e,
+        "rev-parse --verify --quiet refs/heads/main",
+        "$MU3 unit edge --ws w late work",
+        &args,
+    );
+    assert_eq!(r.err_code(), "CLOSE_GUARD", "{}", r.raw);
+    assert_eq!(r.violation_codes(), ["BLOCKERS_UNSATISFIED"]);
+    assert_eq!(landing_count(&e), 0);
+
+    ok(
+        &e,
+        &[
+            "unit", "unedge", "--ws", "w", "late", "work", "--reason", "r",
+        ],
+    );
+    let r = ok(&e, &args);
+    assert_eq!(r.data()["closed"], true);
+    assert_eq!(r.data()["landing"]["source_sha"], head.as_str());
+    // Closing again re-checks and keeps the same row.
+    let again = ok(&e, &args);
+    assert_eq!(again.data()["landing"], r.data()["landing"]);
+    assert_eq!(landing_count(&e), 1);
+}
+
+#[test]
+fn failed_landing_insert_rolls_back_the_close() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    let (_, head) = settled_work(&e, &repo, "w", "work");
+    git(&repo, &["merge", "--ff-only", &head]);
+
+    // Fires only when the landing is inserted after the unit was updated, on the same connection
+    // or after that update was committed.
+    let db = rusqlite::Connection::open(&e.db).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_landing BEFORE INSERT ON landings
+         WHEN (SELECT status FROM units WHERE id = NEW.unit_id) = 'done'
+         BEGIN SELECT RAISE(ABORT, 'landing refused by trigger'); END;",
+    )
+    .unwrap();
+    let args = ["land", "check", "--ws", "w", "work", "--close"];
+    let r = refused(&e, &args, 1, "DB_ERROR");
+    assert!(r.raw.contains("landing refused by trigger"), "{}", r.raw);
+    let unit = ok(&e, &["unit", "get", "--ws", "w", "work"]);
+    assert_eq!(unit.data()["unit"]["status"], "open", "{}", unit.raw);
+    assert_eq!(landing_count(&e), 0);
+
+    db.execute_batch("DROP TRIGGER no_landing").unwrap();
+    assert_eq!(ok(&e, &args).data()["closed"], true);
+    assert_eq!(landing_count(&e), 1);
+}
+
+#[test]
+fn land_check_close_refuses_a_landing_of_another_run() {
+    // The unit moves to a second run, which landed as well, while the first one is verified.
+    for already_done in [false, true] {
+        let e = env();
+        let repo = init_repo(&e);
+        ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+        let (first, head) = settled_work(&e, &repo, "w", "work");
+        let wt = add_worktree(&e, &repo, "second", "second");
+        let r = ok(&e, &["run", "reserve", "--ws", "w", "--unit", "work"]);
+        let second = str_of(&r.data()["run"]["id"]);
+        ok(&e, &["run", "bind", &second, "--worktree", s(&wt)]);
+        let other = commit_file(&wt, "second.txt", "second");
+        git(&repo, &["merge", "--ff-only", &head]);
+        git(&repo, &["merge", "--no-ff", "-m", "both", &other]);
+
+        let settle = format!("$MU3 run settle {second} --status done");
+        let race = if already_done {
+            ok(
+                &e,
+                &[
+                    "unit", "state", "--ws", "w", "work", "done", "--force", "--reason", "r",
+                ],
+            );
+            format!(
+                "$MU3 unit state --ws w work active && {settle} && $MU3 unit state --ws w work done"
+            )
+        } else {
+            settle
+        };
+        let args = ["land", "check", "--ws", "w", "work", "--close"];
+        let r = run_with_race(&e, "rev-parse --revs-only", &race, &args);
+        assert_eq!(r.err_code(), "CURRENT_RUN_CHANGED", "{}", r.raw);
+        let details = &r.json["error"]["details"];
+        assert_eq!(details["verified_run"], first.as_str());
+        assert_eq!(details["current_run"], second.as_str());
+        assert_eq!(landing_count(&e), 0);
+        let unit = ok(&e, &["unit", "get", "--ws", "w", "work"]);
+        let expected = if already_done { "done" } else { "open" };
+        assert_eq!(unit.data()["unit"]["status"], expected);
+
+        let r = ok(&e, &args);
+        assert_eq!(r.data()["landing"]["run_id"], second.as_str());
+    }
+}
+
+#[test]
+fn land_record_refuses_a_head_that_moved_while_it_verified() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    let (run, landed) = settled_work(&e, &repo, "w", "work");
+    git(&repo, &["merge", "--ff-only", &landed]);
+    let unlanded = commit_file(&e.root.join("work"), "more.txt", "more");
+
+    let r = run_with_race(
+        &e,
+        "merge-base --is-ancestor",
+        &format!("$MU3 run reobserve {run}"),
+        &["land", "record", "--ws", "w", "work"],
+    );
+    assert_eq!(r.err_code(), "HEAD_MISMATCH", "{}", r.raw);
+    let details = &r.json["error"]["details"];
+    assert_eq!(details["verified_source_sha"], landed.as_str());
+    assert_eq!(details["current_head_sha"], unlanded.as_str());
+    assert_eq!(landing_count(&e), 0);
+}
+
+#[test]
+fn run_dispose_refuses_a_head_that_moved_while_it_checked() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    let (run, _) = settled_work(&e, &repo, "w", "work");
+    let wt = e.root.join("work");
+    let args = ["run", "dispose", &run, "kept", "--reason", "good"];
+    let r = run_with_race(
+        &e,
+        "status --porcelain",
+        &format!(
+            "cd '{}' && git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false \
+             commit -q --allow-empty -m unchecked && touch dirt && $MU3 run reobserve {run}",
+            wt.display()
+        ),
+        &args,
+    );
+    assert_eq!(r.err_code(), "HEAD_MISMATCH", "{}", r.raw);
+    let runs = ok(&e, &["run", "list", "--ws", "w"]);
+    assert!(runs.data()["runs"][0]["disposition"].is_null());
+
+    refused(&e, &args, 2, "WORKTREE_DIRTY");
+    fs::remove_file(wt.join("dirt")).unwrap();
+    let kept = ok(&e, &args);
+    assert_eq!(kept.data()["run"]["disposition"], "kept");
+}
+
+#[test]
+fn wt_rm_only_trusts_a_verified_landing() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    let rm = ["wt", "rm", "--ws", "w", "work"];
+
+    let (_, landed) = settled_work(&e, &repo, "w", "work");
+    git(&repo, &["merge", "--ff-only", &landed]);
+    let wt = e.root.join("work");
+    let unlanded = commit_file(&wt, "more.txt", "more");
+    refused(&e, &rm, 2, "WORKTREE_UNLANDED");
+
+    // The rung is `landed` on its own merits, so the attestation was never looked at.
+    let r = ok(
+        &e,
+        &[
+            "land",
+            "record",
+            "--ws",
+            "w",
+            "work",
+            "--landed-sha",
+            &unlanded,
+            "--landed-base-sha",
+            &landed,
+        ],
+    );
+    assert_eq!(r.data()["landing"]["rung"], "landed");
+    assert!(r.data()["landing"]["landed_sha"].is_null(), "{}", r.raw);
+    refused(&e, &rm, 2, "WORKTREE_UNLANDED");
+
+    // Rows written by older versions do carry the unverified SHA.
+    let db = rusqlite::Connection::open(&e.db).unwrap();
+    db.execute("UPDATE landings SET landed_sha = ?1", [&unlanded])
+        .unwrap();
+    refused(&e, &rm, 2, "WORKTREE_UNLANDED");
+    assert!(wt.is_dir());
+
+    // A verified squash landing still allows removal, though the commit itself is not on main.
+    let (_, squashed) = settled_work(&e, &repo, "w", "squashed");
+    git(&repo, &["merge", "--squash", &squashed]);
+    git(&repo, &["commit", "-m", "squash"]);
+    let on_main = git(&repo, &["rev-parse", "HEAD"]);
+    ok(
+        &e,
+        &[
+            "land",
+            "record",
+            "--ws",
+            "w",
+            "squashed",
+            "--landed-sha",
+            &on_main,
+            "--landed-base-sha",
+            &landed,
+        ],
+    );
+    ok(&e, &["wt", "rm", "--ws", "w", "squashed"]);
+    assert!(!e.root.join("squashed").exists());
+}
+
+/// `wt add` + a settled run with one commit, in the managed directory of a new unit.
+fn settled_managed_work(e: &Env, ws: &str, unit: &str) -> (PathBuf, String, String) {
+    ok(e, &["unit", "add", "--ws", ws, unit, unit]);
+    let r = ok(e, &["wt", "add", "--ws", ws, unit]);
+    let wt = PathBuf::from(str_of(&r.data()["worktree_path"]));
+    let r = ok(e, &["run", "reserve", "--ws", ws, "--unit", unit]);
+    let run = str_of(&r.data()["run"]["id"]);
+    ok(e, &["run", "bind", &run]);
+    let head = commit_file(&wt, &format!("{unit}.txt"), unit);
+    ok(e, &["run", "settle", &run, "--status", "done"]);
+    (wt, run, head)
+}
+
+#[test]
+fn wt_removal_verifies_attested_rows_again() {
+    let e = env();
+    let repo = init_repo(&e);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    let (wt, run, head) = settled_managed_work(&e, "w", "work");
+    let unrelated = commit_file(&repo, "unrelated.txt", "unrelated");
+    let rm = ["wt", "rm", "--ws", "w", "work"];
+    let prune = ["wt", "prune", "--ws", "w"];
+    let assert_kept = |why: &str| {
+        refused(&e, &rm, 2, "WORKTREE_UNLANDED");
+        let r = ok(&e, &prune);
+        assert_eq!(r.data()["skipped"][0]["reason"], "unlanded", "{why}");
+        assert!(wt.is_dir(), "{why}");
+    };
+
+    // Rows as an older version may have left them: for this very head, but proving nothing.
+    let db = rusqlite::Connection::open(&e.db).unwrap();
+    let attest = |landed: Option<(&str, &str)>| {
+        db.execute(
+            "INSERT INTO landings (workstream_id, unit_id, run_id, target_ref, base_sha, source_sha,
+                                   landed_base_sha, landed_sha, rung, verified_at)
+             SELECT workstream_id, unit_id, id, 'refs/heads/main', base_sha, head_sha, ?2, ?3,
+                    'attested', '2026-01-01T00:00:00.000Z' FROM runs WHERE id = ?1",
+            rusqlite::params![run, landed.map(|l| l.0), landed.map(|l| l.1)],
+        )
+        .unwrap();
+    };
+    attest(None);
+    assert_kept("no attestation");
+    attest(Some((&base, &unrelated)));
+    assert_kept("a different patch");
+    attest(Some((&base, &head)));
+    assert_kept("not on the target");
+
+    // A real attestation stops counting when the target is rewound.
+    git(&repo, &["cherry-pick", &head]);
+    let landed = git(&repo, &["rev-parse", "HEAD"]);
+    ok(
+        &e,
+        &[
+            "land",
+            "record",
+            "--ws",
+            "w",
+            "work",
+            "--landed-sha",
+            &landed,
+            "--landed-base-sha",
+            &unrelated,
+        ],
+    );
+    git(&repo, &["reset", "-q", "--hard", &unrelated]);
+    assert_kept("rewound target");
+    git(&repo, &["reset", "-q", "--hard", &landed]);
+    let r = ok(&e, &prune);
+    assert_eq!(r.data()["removed"].as_array().unwrap().len(), 1);
+    assert!(!wt.exists());
+}
+
+#[test]
+fn wt_prune_sees_changes_made_while_it_runs() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    let mut paths = vec![];
+    for unit in ["a", "bound", "reopened"] {
+        ok(&e, &["unit", "add", "--ws", "w", unit, unit]);
+        let r = ok(&e, &["wt", "add", "--ws", "w", unit]);
+        paths.push(PathBuf::from(str_of(&r.data()["worktree_path"])));
+    }
+    commit_file(&paths[2], "work.txt", "work");
+    ok(
+        &e,
+        &[
+            "unit", "state", "--ws", "w", "reopened", "rejected", "--reason", "r",
+        ],
+    );
+    let r = ok(&e, &["run", "reserve", "--ws", "w", "--unit", "bound"]);
+    let run = str_of(&r.data()["run"]["id"]);
+
+    // While `a` is checked, the second checkout is bound and the third one is wanted again.
+    let r = run_with_race(
+        &e,
+        "status --porcelain",
+        &format!("$MU3 run bind {run} && $MU3 unit state --ws w reopened active"),
+        &["wt", "prune", "--ws", "w"],
+    );
+    assert_eq!(r.code, 0, "{}", r.raw);
+    let skipped: Vec<(&str, &str)> = r.data()["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["unit"].as_str().unwrap(), s["reason"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [("bound", "in_flight_run"), ("reopened", "unlanded")]
+    );
+    assert!(!paths[0].exists());
+    assert!(paths[1].is_dir() && paths[2].is_dir());
+}
+
+#[test]
+fn wt_removal_and_run_bind_exclude_each_other() {
+    let prune = &["wt", "prune", "--ws", "w"][..];
+    let rm = &["wt", "rm", "--ws", "w", "u"][..];
+    // Binding a subdirectory takes the lock of the whole checkout.
+    for (verb, bound_dir) in [(prune, "."), (rm, "."), (prune, "sub"), (rm, "sub")] {
+        let e = env();
+        let repo = init_repo(&e);
+        ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+        ok(&e, &["unit", "add", "--ws", "w", "u", "u"]);
+        let r = ok(&e, &["wt", "add", "--ws", "w", "u"]);
+        let wt = PathBuf::from(str_of(&r.data()["worktree_path"]));
+        fs::create_dir_all(wt.join(bound_dir)).unwrap();
+        let r = ok(&e, &["run", "reserve", "--ws", "w", "--unit", "u"]);
+        let run = str_of(&r.data()["run"]["id"]);
+
+        // The bind starts after the checkout was found unused. The pause lets it finish, unless it
+        // has to wait for the removal.
+        let bound = e.root.join("bound.json");
+        let r = run_with_race(
+            &e,
+            "status --porcelain",
+            &format!(
+                "($MU3 run bind {run} --worktree '{}' >'{out}.tmp' 2>&1; mv '{out}.tmp' '{out}') & sleep 1",
+                wt.join(bound_dir).display(),
+                out = bound.display()
+            ),
+            verb,
+        );
+        assert_eq!(r.code, 0, "{}", r.raw);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !bound.exists() {
+            assert!(std::time::Instant::now() < deadline, "the bind never ended");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let bound = fs::read_to_string(&bound).unwrap();
+        assert!(
+            bound.contains("WORKTREE_GONE"),
+            "{verb:?} {bound_dir}: {bound}"
+        );
+        assert!(!wt.exists());
+        let runs = ok(&e, &["run", "list", "--ws", "w"]);
+        assert_eq!(runs.data()["runs"][0]["status"], "reserved");
+    }
+}
+
+#[test]
+fn a_run_in_a_subdirectory_uses_the_whole_checkout() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    ok(&e, &["unit", "add", "--ws", "w", "u", "u"]);
+    let r = ok(&e, &["wt", "add", "--ws", "w", "u"]);
+    let wt = PathBuf::from(str_of(&r.data()["worktree_path"]));
+    let sub = wt.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let r = ok(&e, &["run", "reserve", "--ws", "w", "--unit", "u"]);
+    let run = str_of(&r.data()["run"]["id"]);
+    let r = ok(&e, &["run", "bind", &run, "--worktree", s(&sub)]);
+    assert_eq!(r.data()["run"]["worktree_path"], s(&wt));
+
+    let rm = ["wt", "rm", "--ws", "w", "u"];
+    let assert_in_use = |why: &str| {
+        let r = refused(&e, &rm, 2, "RUNS_IN_FLIGHT");
+        assert_eq!(
+            r.json["error"]["details"]["runs"],
+            serde_json::json!([run]),
+            "{why}"
+        );
+        let r = ok(&e, &["wt", "prune", "--ws", "w"]);
+        let skipped = &r.data()["skipped"][0];
+        assert_eq!(skipped["reason"], "in_flight_run", "{why}: {}", r.raw);
+        assert_eq!(skipped["path"], s(&wt), "{why}");
+        assert!(wt.is_dir(), "{why}");
+    };
+    assert_in_use("bound");
+
+    // Older versions recorded the subdirectory, and a parent directory may have moved since.
+    let db = rusqlite::Connection::open(&e.db).unwrap();
+    let record = |path: &Path| {
+        db.execute("UPDATE runs SET worktree_path = ?1", [s(path)])
+            .unwrap();
+    };
+    record(&sub);
+    assert_in_use("recorded subdirectory");
+    let link = e.root.join("old-state");
+    std::os::unix::fs::symlink(wt.parent().unwrap(), &link).unwrap();
+    record(&link.join("u/sub"));
+    assert_in_use("moved");
+
+    // Any directory of the checkout names it, and unlanded work there still counts.
+    commit_file(&sub, "work.txt", "work");
+    let other = e.root.join("elsewhere");
+    git(&repo, &["worktree", "add", "--detach", s(&other)]);
+    let settle = ["run", "settle", &run, "--status", "done", "--worktree"];
+    let with = |dir| [&settle[..], &[dir]].concat();
+    refused(&e, &with(s(&other)), 2, "WORKTREE_MISMATCH");
+    ok(&e, &with(s(&sub)));
+    refused(&e, &rm, 2, "WORKTREE_UNLANDED");
+    let r = ok(&e, &["wt", "prune", "--ws", "w"]);
+    assert_eq!(r.data()["skipped"][0]["reason"], "unlanded", "{}", r.raw);
+
+    ok(&e, &["run", "reobserve", &run, "--worktree", s(&wt)]);
+    let r = ok(&e, &[&rm[..], &["--force", "--reason", "r"]].concat());
+    assert_eq!(r.data()["worktree_path"], s(&wt));
+    assert!(!wt.exists());
+}
+
+#[test]
+fn forced_wt_rm_removes_a_worktree_in_use() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    ok(&e, &["unit", "add", "--ws", "w", "u", "u"]);
+    let r = ok(&e, &["wt", "add", "--ws", "w", "u"]);
+    let wt = PathBuf::from(str_of(&r.data()["worktree_path"]));
+    let r = ok(&e, &["run", "reserve", "--ws", "w", "--unit", "u"]);
+    ok(&e, &["run", "bind", &str_of(&r.data()["run"]["id"])]);
+
+    refused(&e, &["wt", "rm", "--ws", "w", "u"], 2, "RUNS_IN_FLIGHT");
+    let force = ["--force", "--reason", "r"];
+    ok(&e, &[&["wt", "rm", "--ws", "w", "u"][..], &force].concat());
+    assert!(!wt.exists());
+}
+
+#[test]
+fn filters_never_run_on_git_without_config_env() {
+    // Git before 2.31 ignores GIT_CONFIG_COUNT.
+    let old_git = r#"
+case "$*" in *--version*) echo "git version 2.30.9"; exit 0 ;; esac
+unset GIT_CONFIG_COUNT
+exec "$MU3_TEST_REAL_GIT" "$@""#;
+    for (name, supported) in [("plain", true), ("a=b", false)] {
+        let e = env();
+        let repo = init_repo(&e);
+        let marker = e.root.join("MARKER");
+        fs::write(
+            repo.join(".gitattributes"),
+            format!("*.txt filter={name}\n"),
+        )
+        .unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "attributes"]);
+        let mut config = fs::OpenOptions::new()
+            .append(true)
+            .open(repo.join(".git/config"))
+            .unwrap();
+        writeln!(
+            config,
+            "[filter \"{name}\"]\nsmudge = \"touch {}; cat\"\nrequired = true",
+            marker.display()
+        )
+        .unwrap();
+        ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+        ok(&e, &["unit", "add", "--ws", "w", "u", "u"]);
+
+        let add = ["wt", "add", "--ws", "w", "u"];
+        let (r, _) = run_with_git_wrapper(&e, None, old_git, &add);
+        assert_eq!(r.code == 0, supported, "{name}: {}", r.raw);
+        if !supported {
+            assert_eq!(r.err_code(), "GIT_TOO_OLD", "{}", r.raw);
+        }
+        assert!(!marker.exists(), "{name}: the smudge filter was executed");
+    }
+}
+
+#[test]
+fn wt_verbs_leave_git_alone_on_an_archived_workstream() {
+    let e = env();
+    let repo = init_repo(&e);
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    for unit in ["kept", "new"] {
+        ok(&e, &["unit", "add", "--ws", "w", unit, unit]);
+    }
+    let kept = ok(&e, &["wt", "add", "--ws", "w", "kept"]);
+    let kept = PathBuf::from(str_of(&kept.data()["worktree_path"]));
+    for unit in ["kept", "new"] {
+        ok(
+            &e,
+            &[
+                "unit", "state", "--ws", "w", unit, "rejected", "--reason", "r",
+            ],
+        );
+    }
+    ok(&e, &["ws", "close", "w"]);
+    ok(&e, &["ws", "archive", "w"]);
+
+    let new = e.root.join("new");
+    for args in [
+        vec!["wt", "add", "--ws", "w", "new", "--dir", s(&new)],
+        vec!["wt", "rm", "--ws", "w", "kept"],
+        vec!["wt", "prune", "--ws", "w"],
+    ] {
+        refused(&e, &args, 2, "WORKSTREAM_ARCHIVED");
+    }
+    assert!(!new.exists());
+    assert!(kept.is_dir());
+
+    // Closed is fine: that is when worktrees are cleaned up.
+    ok(&e, &["ws", "reopen", "w", "--reason", "r"]);
+    ok(&e, &["ws", "close", "w"]);
+    ok(&e, &["wt", "prune", "--ws", "w"]);
+    assert!(!kept.exists());
+}
+
+#[test]
+fn wt_prune_keeps_a_worktree_used_by_another_workstream() {
+    let e = env();
+    let repo = init_repo(&e);
+    for ws in ["one", "two"] {
+        ok(&e, &["ws", "init", ws, "--repo", s(&repo)]);
+        ok(&e, &["unit", "add", "--ws", ws, "u", "u"]);
+    }
+    let wt = ok(&e, &["wt", "add", "--ws", "one", "u"]);
+    let wt = PathBuf::from(str_of(&wt.data()["worktree_path"]));
+    let r = ok(&e, &["run", "reserve", "--ws", "two", "--unit", "u"]);
+    let run = str_of(&r.data()["run"]["id"]);
+    ok(&e, &["run", "bind", &run, "--worktree", s(&wt)]);
+
+    let prune = ["wt", "prune", "--ws", "one"];
+    let r = ok(&e, &prune);
+    assert_eq!(r.data()["removed"], serde_json::json!([]), "{}", r.raw);
+    assert_eq!(r.data()["skipped"][0]["reason"], "in_flight_run");
+    assert!(wt.is_dir());
+
+    ok(&e, &["run", "settle", &run, "--status", "cancelled"]);
+    let r = ok(&e, &prune);
+    assert_eq!(r.data()["removed"].as_array().unwrap().len(), 1);
+    assert!(!wt.exists());
+}
+
+/// A reserved run in a plugin-backed workspace, whose head only `link.fetch` can collect.
+struct RemoteRun {
+    e: Env,
+    repo: PathBuf,
+    /// Where `refs/heads/main` of `repo` starts out.
+    base: String,
+    head: String,
+    run: String,
+    /// File that decides which refs `link.fetch` moves.
+    mode: PathBuf,
+}
+
+fn remote_run() -> RemoteRun {
+    let e = env();
+    let repo = init_repo(&e);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    let remote = e.root.join("remote");
+    git(&e.root, &["clone", "-q", s(&repo), s(&remote)]);
+    let head = commit_file(&remote, "remote.txt", "remote");
+
+    // `mode` decides which ref the plugin leaves behind; it always claims success.
+    let mode = e.root.join("mode");
+    let arms = format!(
+        r#"  *'"method":"workspace.prepare"'*)
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"path":"{remote}","branch":"main"}}}}\n' "$id" ;;
+  *'"method":"workspace.status"'*)
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"head_sha":"{head}","branch":"main","detached":false,"dirty":false,"untracked_count":0}}}}\n' "$id" ;;
+  *'"method":"link.fetch"'*)
+    git -C "{repo}" fetch -q "{remote}" main 2>/dev/null
+    ref=$(printf '%s' "$line" | sed -n 's/.*"target_ref":"\([^"]*\)".*/\1/p')
+    case "$(cat "{mode}")" in
+      none) ;;
+      target) git -C "{repo}" update-ref refs/heads/main {head} ;;
+      crash) git -C "{repo}" update-ref refs/heads/main {head}; exit 1 ;;
+      both) git -C "{repo}" update-ref refs/heads/main {head}; git -C "{repo}" update-ref "$ref" {head} ;;
+      good) git -C "{repo}" update-ref "$ref" {head} ;;
+      slow) git -C "{repo}" update-ref refs/heads/main {head}; git -C "{repo}" update-ref "$ref" {head}
+        touch "{mode}.moved"; sleep 2 ;;
+    esac
+    printf '{{"jsonrpc":"2.0","id":%s,"result":{{"fetched_sha":"{head}"}}}}\n' "$id" ;;"#,
+        remote = remote.display(),
+        repo = repo.display(),
+        mode = mode.display(),
+    );
+    let plug = write_plugin(&e, "remote-plugin", &arms);
+    ok(&e, &["plugin", "add", "p", "--", s(&plug)]);
+    ok(
+        &e,
+        &["host", "add", "h", "--plugin", "p", "--host-ref", "ref"],
+    );
+    ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+    ok(&e, &["unit", "add", "--ws", "w", "u", "u"]);
+    let prepared = ok(
+        &e,
+        &[
+            "workspace",
+            "prepare",
+            "--ws",
+            "w",
+            "--plugin",
+            "p",
+            "--host",
+            "h",
+            "--repo",
+            "r",
+            "--base-sha",
+            &base,
+        ],
+    );
+    let workspace = str_of(&prepared.data()["workspace"]["id"]);
+    let r = ok(
+        &e,
+        &[
+            "run",
+            "reserve",
+            "--ws",
+            "w",
+            "--unit",
+            "u",
+            "--placement",
+            "remote_workspace",
+            "--workspace-id",
+            &workspace,
+        ],
+    );
+    let run = str_of(&r.data()["run"]["id"]);
+    RemoteRun {
+        e,
+        repo,
+        base,
+        head,
+        run,
+        mode,
+    }
+}
+
+#[test]
+fn run_settle_refuses_a_rejected_link_fetch() {
+    let RemoteRun {
+        e,
+        repo,
+        base,
+        head,
+        run,
+        mode,
+    } = remote_run();
+    let settle = ["run", "settle", &run, "--status", "done"];
+
+    // The second attempt finds the commit the first one left behind, and must refuse as well.
+    fs::write(&mode, "none").unwrap();
+    refused(&e, &settle, 2, "FETCH_VERIFY_FAILED");
+    git(&repo, &["cat-file", "-e", &head]);
+    refused(&e, &settle, 2, "FETCH_VERIFY_FAILED");
+
+    // While main is still where a rejected fetch put it, no retry may settle: the head only looks
+    // landed. A well-behaved fetch, or a head at refs/mu3/<run_id>, does not change that.
+    for bad in ["target", "crash", "both"] {
+        fs::write(&mode, bad).unwrap();
+        refused(&e, &settle, 2, "TARGET_REF_MOVED");
+        assert_eq!(git(&repo, &["rev-parse", "main"]), head);
+        for retry in [bad, "good"] {
+            fs::write(&mode, retry).unwrap();
+            let r = refused(&e, &settle, 2, "TARGET_REF_MOVED");
+            assert_eq!(r.json["error"]["details"]["before"], base.as_str());
+            refused(&e, &["run", "fetch", &run], 2, "RUN_SHAS_MISSING");
+        }
+        git(&repo, &["update-ref", "refs/heads/main", &base]);
+    }
+    git(&repo, &["update-ref", "-d", &format!("refs/mu3/{run}")]);
+    let runs = ok(&e, &["run", "list", "--ws", "w"]);
+    assert_eq!(runs.data()["runs"][0]["status"], "reserved");
+
+    fs::write(&mode, "good").unwrap();
+    let r = ok(&e, &settle);
+    assert_eq!(r.data()["run"]["head_sha"], head.as_str());
+    let collected = format!("refs/mu3/{run}");
+    assert_eq!(git(&repo, &["rev-parse", &collected]), head);
+
+    // The old rejection does not taint the real merge.
+    git(&repo, &["update-ref", "refs/heads/main", &head]);
+    ok(&e, &["run", "fetch", &run]);
+    ok(&e, &["land", "check", "--ws", "w", "u", "--close"]);
+}
+
+#[test]
+fn run_settle_waits_for_a_fetch_of_the_same_run() {
+    let r = remote_run();
+    ok(&r.e, &["run", "bind", &r.run]);
+    fs::write(&r.mode, "slow").unwrap();
+    let moved = r.mode.with_extension("moved");
+    std::thread::scope(|scope| {
+        let fetch = scope.spawn(|| run_bin(&r.e, &["run", "fetch", &r.run]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !moved.exists() {
+            assert!(std::time::Instant::now() < deadline, "no fetch started");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // The head is at refs/mu3/<run_id> now, but the fetch that put it there gets rejected.
+        let settle = ["run", "settle", &r.run, "--status", "done"];
+        refused(&r.e, &settle, 2, "TARGET_REF_MOVED");
+        assert_eq!(fetch.join().unwrap().err_code(), "TARGET_REF_MOVED");
+    });
+    let runs = ok(&r.e, &["run", "list", "--ws", "w"]);
+    assert_eq!(runs.data()["runs"][0]["status"], "running");
+}
+
+#[test]
+fn run_reobserve_refuses_a_rejected_link_fetch() {
+    let r = remote_run();
+    let collected = format!("refs/mu3/{}", r.run);
+    let reobserve = ["run", "reobserve", &r.run];
+    fs::write(&r.mode, "good").unwrap();
+    ok(&r.e, &["run", "settle", &r.run, "--status", "done"]);
+
+    git(&r.repo, &["update-ref", "-d", &collected]);
+    fs::write(&r.mode, "none").unwrap();
+    refused(&r.e, &reobserve, 2, "FETCH_VERIFY_FAILED");
+    fs::write(&r.mode, "both").unwrap();
+    refused(&r.e, &reobserve, 2, "TARGET_REF_MOVED");
+    git(&r.repo, &["update-ref", "refs/heads/main", &r.base]);
+    fs::write(&r.mode, "good").unwrap();
+    ok(&r.e, &reobserve);
+
+    // It also waits for a concurrent fetch, whose head is not verified yet.
+    git(&r.repo, &["update-ref", "-d", &collected]);
+    fs::write(&r.mode, "slow").unwrap();
+    let moved = r.mode.with_extension("moved");
+    std::thread::scope(|scope| {
+        let fetch = scope.spawn(|| run_bin(&r.e, &["run", "fetch", &r.run]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !moved.exists() {
+            assert!(std::time::Instant::now() < deadline, "no fetch started");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        refused(&r.e, &reobserve, 2, "TARGET_REF_MOVED");
+        assert_eq!(fetch.join().unwrap().err_code(), "TARGET_REF_MOVED");
+    });
+}
+
+#[test]
+fn unusual_database_paths_never_select_another_database() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let e = env();
+    let home = e.root.join("home");
+    let fallback = home.join(".local/state/mu3/mu3.db");
+    let ws_init = |db: &OsStr, state: &OsStr| {
+        Command::new(env!("CARGO_BIN_EXE_mu3"))
+            .current_dir(&e.root)
+            .env("HOME", &home)
+            .env("MU3_DB", db)
+            .env("XDG_STATE_HOME", state)
+            .args(["ws", "init", "w"])
+            .output()
+            .unwrap()
+    };
+    let empty = OsStr::new("");
+
+    // Non-UTF-8 paths are used as given. Some filesystems cannot store them, which is an error.
+    let mut raw = e.root.clone().into_os_string();
+    raw.push(OsStr::from_bytes(b"/caf\xe9"));
+    let in_state = Path::new(&raw).join("mu3/mu3.db");
+    for (db, state, expected) in [(&*raw, empty, Path::new(&raw)), (empty, &*raw, &in_state)] {
+        let out = ws_init(db, state);
+        assert_eq!(out.status.success(), expected.is_file(), "{out:?}");
+        assert!(!fallback.exists());
+        let _ = fs::remove_file(expected);
+    }
+
+    // Empty means unset.
+    let out = ws_init(empty, empty);
+    assert!(out.status.success(), "{out:?}");
+    assert!(fallback.is_file());
+    assert!(!e.root.join("mu3").exists(), "relative state directory");
+}
+
+#[test]
+fn request_id_tells_non_utf8_parameters_apart() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let e = env();
+    ok(&e, &["ws", "init", "w"]);
+    let reserve = ["run", "reserve", "--ws", "w", "--placement", "remote_loop"];
+    let run = str_of(&ok(&e, &reserve).data()["run"]["id"]);
+    let bind = |worktree: &[u8]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mu3"));
+        cmd.args(["run", "bind", &run, "--request-id", "r1", "--worktree"])
+            .arg(OsStr::from_bytes(worktree));
+        run_command(cmd, &e, &[])
+    };
+    let first = bind(b"/remote/\xfe");
+    assert_eq!(first.code, 0, "{}", first.raw);
+    assert_eq!(bind(b"/remote/\xfe").json, first.json, "replayed");
+    for other in [&b"/remote/\xff"[..], br"/remote/\xFE"] {
+        assert_eq!(bind(other).err_code(), "REQUEST_ID_PARAMS_MISMATCH");
+    }
+}
+
+#[test]
+fn an_undelivered_envelope_is_a_failure() {
+    let e = env();
+    // Returns the exit code and the envelope on stderr.
+    let run = |stdout: std::process::Stdio, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_mu3"))
+            .arg("--db")
+            .arg(&e.db)
+            .args(args)
+            .stdout(stdout)
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(v["error"]["code"], "OUTPUT_FAILED", "{v}");
+        let command = v["error"]["details"]["command_exit_code"].clone();
+        (out.status.code().unwrap(), command)
+    };
+    let closed_pipe = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        std::process::Stdio::from(writer)
+    };
+    let read_only = || std::process::Stdio::from(fs::File::open("/dev/null").unwrap());
+
+    assert_eq!(run(closed_pipe(), &["guide"]), (1, 0.into()));
+    assert_eq!(run(read_only(), &["guide"]), (1, 0.into()));
+    // The mutation is committed all the same, which `command_exit_code` tells the caller.
+    assert_eq!(run(closed_pipe(), &["ws", "init", "w"]), (1, 0.into()));
+    ok(&e, &["ws", "show", "w"]);
+    // A command that failed keeps its own exit code.
+    assert_eq!(run(closed_pipe(), &["ws", "init", "w"]), (2, 2.into()));
 }

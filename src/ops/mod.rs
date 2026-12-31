@@ -327,15 +327,23 @@ pub fn require_ws_open(ws: &Workstream) -> Result<()> {
             format!("workstream '{}' is closed; reopen it first", ws.name),
             json!({ "workstream": ws.name, "status": "closed" }),
         )),
-        WorkstreamStatus::Archived => Err(refuse(
+        WorkstreamStatus::Archived => require_ws_not_archived(ws),
+    }
+}
+
+/// Archived workstreams take no more events, so nothing that logs one may start on them.
+pub fn require_ws_not_archived(ws: &Workstream) -> Result<()> {
+    if ws.status == WorkstreamStatus::Archived {
+        return Err(refuse(
             "WORKSTREAM_ARCHIVED",
             format!(
                 "workstream '{}' is archived; reopen it first (ws reopen)",
                 ws.name
             ),
             json!({ "workstream": ws.name, "status": "archived" }),
-        )),
+        ));
     }
+    Ok(())
 }
 
 pub fn require_unit_not_done(unit: &Unit, action: &str) -> Result<()> {

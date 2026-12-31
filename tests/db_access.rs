@@ -12,11 +12,12 @@ use rusqlite::{Connection, ErrorCode};
 use serde_json::{json, Map, Value};
 use tempfile::{tempdir, TempDir};
 
-const INDEXES: [&str; 6] = [
+const INDEXES: [&str; 7] = [
     "idx_edges_blocked_blocker",
     "idx_effects_pending_exp",
     "idx_events_ws_human_needed",
     "idx_runs_unit_lookup",
+    "idx_runs_worktree",
     "idx_runs_ws_in_flight",
     "idx_runs_ws_undisposed",
 ];
@@ -151,7 +152,7 @@ fn populate(c: &Connection) {
     reserve(c, Some("waved"), RunKind::Work, Some("open"));
     let arm = reserve(c, Some("finding"), RunKind::Explore, Some("closed"));
     run_settle(c, &arm.id, &RunSettle::new(RunStatus::Done)).unwrap();
-    run_dispose(c, &arm.id, Disposition::Dropped, "not needed", false).unwrap();
+    run_dispose(c, &arm.id, Disposition::Dropped, "not needed", false, None).unwrap();
     reserve(c, None, RunKind::Explore, Some("open"));
 
     for (body, resolved) in [("answered", true), ("pending", false)] {
@@ -226,6 +227,8 @@ fn hot_queries_use_lookup_indexes_and_never_scan_a_table() {
         status_units(c, "w").unwrap();
         status_snapshot(c, "w").unwrap();
         mu3::plugin::sweep_stale_effects(c).unwrap();
+        in_flight_runs_within(c, "/wt").unwrap();
+        units_within(c, 1, "/wt").unwrap();
     });
     for (sql, plan) in &plans {
         for line in plan {
@@ -299,6 +302,55 @@ fn attention_queries_use_the_sparse_partial_indexes() {
                 }
             }
             assert_eq!(found, expected, "{label}: {index}: {plans:#?}");
+        }
+    }
+}
+
+#[test]
+fn worktree_lookups_match_whole_directories_through_their_index() {
+    let (_dir, fresh) = temp_db();
+    populate(&open_db(&fresh).unwrap());
+    let (_dir2, legacy) = temp_db();
+    populate(&legacy_db(&legacy));
+    for path in [fresh, legacy] {
+        let mut c = open_db(&path).unwrap();
+        let ws = ws_get(&c, "w").unwrap().id;
+        let unit = unit_add(&c, "w", "shared", "Shared", UnitKind::Work, None, None).unwrap();
+        c.execute("UPDATE runs SET worktree_path = NULL", [])
+            .unwrap();
+        let mut runs = vec![];
+        for dir in ["/wt/a", "/wt/a/sub", "/wt/a-b", "/wt/a0", "/wt", "/wt/A"] {
+            let mut r = RunReserve::new("w", RunKind::Review);
+            r.unit_local_id = Some(&unit.local_id);
+            let id = run_reserve(&c, &r).unwrap().id;
+            c.execute(
+                "UPDATE runs SET worktree_path = ?1 WHERE id = ?2",
+                [dir, &id],
+            )
+            .unwrap();
+            runs.push(id);
+        }
+        let mut found = in_flight_runs_within(&c, "/wt/a").unwrap();
+        found.sort();
+        let mut expected = runs[..2].to_vec();
+        expected.sort();
+        assert_eq!(found, expected);
+        let ids = |ws, path| -> Vec<i64> {
+            let units = units_within(&c, ws, path).unwrap();
+            units.iter().map(|u| u.id).collect()
+        };
+        assert_eq!(ids(ws, "/wt/a"), [unit.id]);
+        assert!(ids(ws, "/wt/b").is_empty());
+        assert!(ids(ws + 1, "/wt/a").is_empty(), "another workstream");
+
+        let plans = plans(&mut c, |c| {
+            in_flight_runs_within(c, "/wt/a").unwrap();
+            units_within(c, ws, "/wt/a").unwrap();
+        });
+        assert_eq!(plans.len(), 2);
+        for (sql, plan) in &plans {
+            let used = plan.iter().any(|l| l.contains("idx_runs_worktree"));
+            assert!(used, "{sql}: {plan:#?}");
         }
     }
 }

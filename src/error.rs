@@ -46,6 +46,16 @@ pub enum Mu3Error {
         next: Vec<NextHint>,
     },
 
+    #[error(
+        "could not write the result to stdout ({source}); the command had already finished with \
+         exit code {exit_code}, so check the state before retrying"
+    )]
+    OutputFailed {
+        /// What the command would have exited with. `0` means its changes were committed.
+        exit_code: i32,
+        source: std::io::Error,
+    },
+
     #[error("git error: {0}")]
     Git(String),
 
@@ -78,6 +88,7 @@ impl Mu3Error {
             Mu3Error::HumanNeeded { code, .. } => code,
             Mu3Error::EffectOutcomeUnknown { .. } => "EFFECT_OUTCOME_UNKNOWN",
             Mu3Error::Plugin { code, .. } => code,
+            Mu3Error::OutputFailed { .. } => "OUTPUT_FAILED",
             Mu3Error::Git(_) => "GIT_ERROR",
             Mu3Error::Db(_) => "DB_ERROR",
             Mu3Error::Io(_) => "IO_ERROR",
@@ -100,6 +111,7 @@ impl Mu3Error {
                 "plugin": plugin,
                 "method": method,
             }),
+            Mu3Error::OutputFailed { exit_code, .. } => json!({ "command_exit_code": exit_code }),
             _ => Value::Null,
         }
     }

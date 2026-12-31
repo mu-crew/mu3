@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use mu3::db::open_db;
 use mu3::error::{Mu3Error, Result};
 use mu3::model::*;
@@ -534,7 +536,7 @@ fn run_reserve_settle_bind_refused_on_done_unit_and_closed_workstream() {
     );
     refused(run_bind(&c, &r.id, &RunBind::default()), "UNIT_DONE");
     refused(
-        run_dispose(&c, &r.id, Disposition::Dropped, "x", false),
+        run_dispose(&c, &r.id, Disposition::Dropped, "x", false, None),
         "UNIT_DONE",
     );
 
@@ -565,7 +567,7 @@ fn run_reserve_settle_bind_refused_on_done_unit_and_closed_workstream() {
         "WORKSTREAM_CLOSED",
     );
     refused(
-        run_dispose(&c, &rk.id, Disposition::Dropped, "x", false),
+        run_dispose(&c, &rk.id, Disposition::Dropped, "x", false, None),
         "WORKSTREAM_CLOSED",
     );
     refused(
@@ -813,13 +815,13 @@ fn dispose_status_rules_reason_redispose_and_kinds() {
         Disposition::Deferred,
     ] {
         refused(
-            run_dispose(&c, &running.id, d, "why", false),
+            run_dispose(&c, &running.id, d, "why", false, None),
             "DISPOSITION_STATUS",
         );
     }
     let reserved = reserve(&c, Some("u"), RunKind::Work, Some("t"));
     refused(
-        run_dispose(&c, &reserved.id, Disposition::Dropped, "why", false),
+        run_dispose(&c, &reserved.id, Disposition::Dropped, "why", false, None),
         "DISPOSITION_STATUS",
     );
 
@@ -827,47 +829,78 @@ fn dispose_status_rules_reason_redispose_and_kinds() {
     let failed = reserve(&c, Some("u"), RunKind::Work, Some("t"));
     run_settle(&c, &failed.id, &RunSettle::new(RunStatus::Failed)).unwrap();
     refused(
-        run_dispose(&c, &failed.id, Disposition::Kept, "why", false),
+        run_dispose(&c, &failed.id, Disposition::Kept, "why", false, None),
         "DISPOSITION_STATUS",
     );
-    let d = run_dispose(&c, &failed.id, Disposition::Dropped, "crashed", false).unwrap();
+    let d = run_dispose(&c, &failed.id, Disposition::Dropped, "crashed", false, None).unwrap();
     assert_eq!(d.disposition, Some(Disposition::Dropped));
     assert_eq!(d.disposition_reason.as_deref(), Some("crashed"));
     let cancelled = reserve(&c, Some("u"), RunKind::Explore, Some("t"));
     run_settle(&c, &cancelled.id, &RunSettle::new(RunStatus::Cancelled)).unwrap();
-    run_dispose(&c, &cancelled.id, Disposition::Deferred, "later", false).unwrap();
+    run_dispose(
+        &c,
+        &cancelled.id,
+        Disposition::Deferred,
+        "later",
+        false,
+        None,
+    )
+    .unwrap();
 
     // reason required
     let done = reserve(&c, Some("u"), RunKind::Work, Some("t"));
     settle_done_work(&c, &done.id, "h1");
     refused(
-        run_dispose(&c, &done.id, Disposition::Kept, "  ", false),
+        run_dispose(&c, &done.id, Disposition::Kept, "  ", false, Some("h1")),
         "REASON_REQUIRED",
     );
-    run_dispose(&c, &done.id, Disposition::Kept, "best arm", false).unwrap();
+    run_dispose(
+        &c,
+        &done.id,
+        Disposition::Kept,
+        "best arm",
+        false,
+        Some("h1"),
+    )
+    .unwrap();
 
     // ALREADY_DISPOSED without --redispose (even to the same value).
     let e = refused(
-        run_dispose(&c, &done.id, Disposition::Dropped, "changed mind", false),
+        run_dispose(
+            &c,
+            &done.id,
+            Disposition::Dropped,
+            "changed mind",
+            false,
+            None,
+        ),
         "ALREADY_DISPOSED",
     );
     assert_eq!(e.details()["disposition"], "kept");
     refused(
-        run_dispose(&c, &done.id, Disposition::Kept, "again", false),
+        run_dispose(&c, &done.id, Disposition::Kept, "again", false, Some("h1")),
         "ALREADY_DISPOSED",
     );
     assert_eq!(
         run_get(&c, &done.id).unwrap().disposition,
         Some(Disposition::Kept)
     );
-    let re = run_dispose(&c, &done.id, Disposition::Deferred, "changed mind", true).unwrap();
+    let re = run_dispose(
+        &c,
+        &done.id,
+        Disposition::Deferred,
+        "changed mind",
+        true,
+        Some("h1"),
+    )
+    .unwrap();
     assert_eq!(re.disposition, Some(Disposition::Deferred));
     assert_eq!(re.disposition_reason.as_deref(), Some("changed mind"));
 
     // review/refute runs take no disposition.
     let rv = verdict_run(&c, "u", RunKind::Review, Some("h1"), Verdict::Pass);
     refused(
-        run_dispose(&c, &rv.id, Disposition::Kept, "x", false),
+        run_dispose(&c, &rv.id, Disposition::Kept, "x", false, None),
         "DISPOSITION_NOT_APPLICABLE",
     );
 
@@ -887,7 +920,7 @@ fn tournament_single_winner_and_atomic_current_run() {
     settle_done_work(&c, &b.id, "hb");
     assert_eq!(unit_get(&c, "w", "u").unwrap().current_run_id, None);
 
-    run_dispose(&c, &a.id, Disposition::Kept, "winner", false).unwrap();
+    run_dispose(&c, &a.id, Disposition::Kept, "winner", false, Some("ha")).unwrap();
     assert_eq!(
         unit_get(&c, "w", "u").unwrap().current_run_id.as_deref(),
         Some(a.id.as_str())
@@ -895,7 +928,7 @@ fn tournament_single_winner_and_atomic_current_run() {
 
     // Second kept arm is refused and does not touch current_run_id.
     let e = refused(
-        run_dispose(&c, &b.id, Disposition::Kept, "also good", false),
+        run_dispose(&c, &b.id, Disposition::Kept, "also good", false, Some("hb")),
         "WINNER_EXISTS",
     );
     assert_eq!(e.details()["winner"], a.id);
@@ -906,19 +939,35 @@ fn tournament_single_winner_and_atomic_current_run() {
     );
 
     // Moving the winner to dropped clears current_run_id atomically...
-    run_dispose(&c, &a.id, Disposition::Dropped, "regressed", true).unwrap();
+    run_dispose(&c, &a.id, Disposition::Dropped, "regressed", true, None).unwrap();
     assert_eq!(unit_get(&c, "w", "u").unwrap().current_run_id, None);
     // ...which lets the other arm be kept and become current.
-    run_dispose(&c, &b.id, Disposition::Kept, "new winner", false).unwrap();
+    run_dispose(
+        &c,
+        &b.id,
+        Disposition::Kept,
+        "new winner",
+        false,
+        Some("hb"),
+    )
+    .unwrap();
     assert_eq!(
         unit_get(&c, "w", "u").unwrap().current_run_id.as_deref(),
         Some(b.id.as_str())
     );
     // Deferring the current run also clears it.
-    run_dispose(&c, &b.id, Disposition::Deferred, "park it", true).unwrap();
+    run_dispose(
+        &c,
+        &b.id,
+        Disposition::Deferred,
+        "park it",
+        true,
+        Some("hb"),
+    )
+    .unwrap();
     assert_eq!(unit_get(&c, "w", "u").unwrap().current_run_id, None);
     // Re-keeping the old arm after being dropped works too.
-    run_dispose(&c, &a.id, Disposition::Kept, "back again", true).unwrap();
+    run_dispose(&c, &a.id, Disposition::Kept, "back again", true, Some("ha")).unwrap();
     assert_eq!(
         unit_get(&c, "w", "u").unwrap().current_run_id.as_deref(),
         Some(a.id.as_str())
@@ -937,8 +986,16 @@ fn losing_arm_fail_review_does_not_block_closing_the_winner() {
     verdict_run(&c, "u", RunKind::Review, Some("sha-a"), Verdict::Pass);
     verdict_run(&c, "u", RunKind::Review, Some("sha-b"), Verdict::Fail);
     verdict_run(&c, "u", RunKind::Refute, Some("sha-b"), Verdict::Refuted);
-    run_dispose(&c, &a.id, Disposition::Kept, "winner", false).unwrap();
-    run_dispose(&c, &b.id, Disposition::Dropped, "judge failed it", false).unwrap();
+    run_dispose(&c, &a.id, Disposition::Kept, "winner", false, Some("sha-a")).unwrap();
+    run_dispose(
+        &c,
+        &b.id,
+        Disposition::Dropped,
+        "judge failed it",
+        false,
+        None,
+    )
+    .unwrap();
 
     let out = state(&c, "u", UnitStatus::Done).unwrap();
     assert!(
@@ -1070,7 +1127,7 @@ fn guard_3_undisposed_explore_and_waved_work_arms_block() {
         guard_codes(state(&c, "g", UnitStatus::Done)),
         vec!["UNDISPOSED_ARMS"]
     );
-    run_dispose(&c, &ex.id, Disposition::Dropped, "not useful", false).unwrap();
+    run_dispose(&c, &ex.id, Disposition::Dropped, "not useful", false, None).unwrap();
     assert!(state(&c, "g", UnitStatus::Done).unwrap().changed);
 
     // Waved work arm (code unit): needs disposition even when not the winner.
@@ -1079,14 +1136,14 @@ fn guard_3_undisposed_explore_and_waved_work_arms_block() {
     let lose = reserve(&c, Some("u"), RunKind::Work, Some("t"));
     settle_done_work(&c, &win.id, "h1");
     settle_done_work(&c, &lose.id, "h2");
-    run_dispose(&c, &win.id, Disposition::Kept, "w", false).unwrap();
+    run_dispose(&c, &win.id, Disposition::Kept, "w", false, Some("h1")).unwrap();
     let e = state(&c, "u", UnitStatus::Done).unwrap_err();
     assert_eq!(violation_codes(&e), vec!["UNDISPOSED_ARMS"]);
     assert_eq!(
         e.details()["violations"][0]["details"]["runs"][0]["run"],
         lose.id
     );
-    run_dispose(&c, &lose.id, Disposition::Dropped, "lost", false).unwrap();
+    run_dispose(&c, &lose.id, Disposition::Dropped, "lost", false, None).unwrap();
     assert!(state(&c, "u", UnitStatus::Done).unwrap().changed);
 
     // Non-waved done work runs and failed explore runs do not need a disposition.
@@ -1529,7 +1586,15 @@ fn ws_close_standalone_runs_are_checked_but_do_not_block_when_resolved() {
     // Now it is a done explore run with no disposition.
     let e = ws_close(&c, "w", GuardOpts::default(), solid).unwrap_err();
     assert_eq!(violation_codes(&e), vec!["UNDISPOSED_ARMS"]);
-    run_dispose(&c, &fl.id, Disposition::Dropped, "nothing useful", false).unwrap();
+    run_dispose(
+        &c,
+        &fl.id,
+        Disposition::Dropped,
+        "nothing useful",
+        false,
+        None,
+    )
+    .unwrap();
 
     // A done standalone waved work arm also blocks.
     let arm = reserve(&c, None, RunKind::Work, Some("tourney"));
@@ -1538,7 +1603,7 @@ fn ws_close_standalone_runs_are_checked_but_do_not_block_when_resolved() {
         violation_codes(&ws_close(&c, "w", GuardOpts::default(), solid).unwrap_err()),
         vec!["UNDISPOSED_ARMS"]
     );
-    run_dispose(&c, &arm.id, Disposition::Deferred, "later", false).unwrap();
+    run_dispose(&c, &arm.id, Disposition::Deferred, "later", false, None).unwrap();
 
     let out = ws_close(&c, "w", GuardOpts::default(), solid).unwrap();
     assert!(out.closed);
@@ -2018,7 +2083,7 @@ fn status_snapshot_is_complete() {
     run_bind(&c, &b.id, &RunBind::default()).unwrap();
     let d = reserve(&c, Some("tour"), RunKind::Explore, Some("closed-wave"));
     run_settle(&c, &d.id, &RunSettle::new(RunStatus::Done)).unwrap();
-    run_dispose(&c, &d.id, Disposition::Dropped, "meh", false).unwrap();
+    run_dispose(&c, &d.id, Disposition::Dropped, "meh", false, None).unwrap();
     event_add(
         &c,
         "w",
@@ -2396,6 +2461,24 @@ fn workspace_crud_lifecycle() {
     assert_eq!(minted.id.len(), 36);
     assert_eq!(workspace_list(&c, Some("w")).unwrap().len(), 2);
     assert_eq!(workspace_list(&c, None).unwrap().len(), 2);
+
+    // A run can reference an active workspace of its own workstream (composite FK ok).
+    let mut a = RunReserve::new("w", RunKind::Explore);
+    a.workspace_id = Some("eff-1");
+    a.host_id = Some(host.id);
+    a.placement = Placement::RemoteWorkspace;
+    a.harness = Harness::Claude;
+    let r = run_reserve(&c, &a).unwrap();
+    assert_eq!(r.workspace_id.as_deref(), Some("eff-1"));
+    assert_eq!(r.placement, Placement::RemoteWorkspace);
+    assert_eq!(r.harness, Harness::Claude);
+    ws_init(&c, "w2", None, "main", "refs/heads/main", None).unwrap();
+    a.ws_name = "w2";
+    refused(run_reserve(&c, &a), "CROSS_WORKSTREAM");
+    a.ws_name = "w";
+    a.workspace_id = Some(&minted.id);
+    refused(run_reserve(&c, &a), "WORKSPACE_NOT_ACTIVE");
+
     workspace_mark_state(
         &c,
         "eff-1",
@@ -2413,16 +2496,13 @@ fn workspace_crud_lifecycle() {
         Err(Mu3Error::NotFound(_))
     ));
 
-    // A run can reference the workspace (composite FK ok) and settled run keeps it.
-    let mut a = RunReserve::new("w", RunKind::Explore);
+    // A removed workspace takes no new runs, and the earlier run keeps its reference.
     a.workspace_id = Some("eff-1");
-    a.host_id = Some(host.id);
-    a.placement = Placement::RemoteWorkspace;
-    a.harness = Harness::Claude;
-    let r = run_reserve(&c, &a).unwrap();
-    assert_eq!(r.workspace_id.as_deref(), Some("eff-1"));
-    assert_eq!(r.placement, Placement::RemoteWorkspace);
-    assert_eq!(r.harness, Harness::Claude);
+    refused(run_reserve(&c, &a), "WORKSPACE_NOT_ACTIVE");
+    assert_eq!(
+        run_get(&c, &r.id).unwrap().workspace_id.as_deref(),
+        Some("eff-1")
+    );
     // closed workstreams refuse new pending workspaces
     ws_close(
         &c,
@@ -2595,7 +2675,15 @@ fn non_wave_work_settle_refused_while_another_arm_is_kept() {
     add(&c, "u", UnitKind::Work);
     let arm = reserve(&c, Some("u"), RunKind::Work, Some("t"));
     settle_done_work(&c, &arm.id, "sha-arm");
-    run_dispose(&c, &arm.id, Disposition::Kept, "winner", false).unwrap();
+    run_dispose(
+        &c,
+        &arm.id,
+        Disposition::Kept,
+        "winner",
+        false,
+        Some("sha-arm"),
+    )
+    .unwrap();
     assert_eq!(
         unit_get(&c, "w", "u").unwrap().current_run_id.as_deref(),
         Some(arm.id.as_str())
@@ -2631,7 +2719,7 @@ fn non_wave_work_settle_refused_while_another_arm_is_kept() {
         Some(arm.id.as_str())
     );
     // Dropping the winner first makes it possible again.
-    run_dispose(&c, &arm.id, Disposition::Dropped, "replace", true).unwrap();
+    run_dispose(&c, &arm.id, Disposition::Dropped, "replace", true, None).unwrap();
     run_settle(
         &c,
         &plain.id,
@@ -2667,6 +2755,13 @@ fn run_bind_and_settle_carry_workspace_and_session_without_raw_sql() {
         )
     })
     .unwrap();
+    workspace_mark_state(
+        &c,
+        &wsp.id,
+        WorkspaceState::Active,
+        &WorkspaceUpdate::default(),
+    )
+    .unwrap();
     add(&c, "u", UnitKind::Finding);
     let mut a = RunReserve::new("w", RunKind::Explore);
     a.unit_local_id = Some("u");
@@ -2689,17 +2784,21 @@ fn run_bind_and_settle_carry_workspace_and_session_without_raw_sql() {
     assert_eq!(bound.workspace_id.as_deref(), Some(wsp.id.as_str()));
     assert_eq!(bound.base_sha.as_deref(), Some("reserve-base"));
     assert_eq!(bound.head_sha.as_deref(), Some("late-head"));
-    // The workspace attaches once and never rebinds.
-    let rebound = run_bind(
-        &c,
-        &r.id,
-        &RunBind {
-            workspace_id: Some("other"),
+    // The workspace attaches once. A bind that observed its SHAs anywhere else is refused, so the
+    // run never ends up with one workspace's id and another checkout's head.
+    for workspace_id in [Some("other"), None] {
+        let elsewhere = RunBind {
+            workspace_id,
+            worktree_path: Some("/elsewhere"),
+            head_sha: Some("other-head"),
             ..Default::default()
-        },
-    )
-    .unwrap();
+        };
+        refused(run_bind(&c, &r.id, &elsewhere), "RUN_WORKSPACE_CONFLICT");
+    }
+    let rebound = run_bind(&c, &r.id, &RunBind::default()).unwrap();
     assert_eq!(rebound.workspace_id.as_deref(), Some(wsp.id.as_str()));
+    assert_eq!(rebound.head_sha.as_deref(), Some("late-head"));
+    assert_eq!(rebound.worktree_path, None);
 
     let settled = run_settle(
         &c,
@@ -2903,4 +3002,116 @@ fn verdict_supersession_matches_the_pairwise_reference() {
         check(&history);
     }
     assert!(standing > 1_000 && cleared > 100, "{standing} / {cleared}");
+}
+
+// ---------------------------------------------------------------------------
+// Audit regressions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn keeping_a_code_run_requires_a_check_of_its_current_head() {
+    let (_d, c) = setup();
+    add(&c, "u", UnitKind::Work);
+    let arm = reserve(&c, Some("u"), RunKind::Work, Some("t"));
+    settle_done_work(&c, &arm.id, "checked");
+    // The head moves after the caller checked the checkout.
+    run_reobserve(&c, &arm.id, "moved", None, Some(true)).unwrap();
+
+    for verified in [Some("checked"), None] {
+        for d in [Disposition::Kept, Disposition::Deferred] {
+            let e = refused(
+                run_dispose(&c, &arm.id, d, "why", false, verified),
+                "HEAD_MISMATCH",
+            );
+            assert_eq!(e.details()["run_head"], "moved");
+        }
+    }
+    assert_eq!(run_get(&c, &arm.id).unwrap().disposition, None);
+    assert_eq!(unit_get(&c, "w", "u").unwrap().current_run_id, None);
+
+    run_dispose(&c, &arm.id, Disposition::Kept, "why", false, Some("moved")).unwrap();
+}
+
+/// The `next` categories that mention `unit`.
+fn next_categories(c: &Connection, unit: &str) -> Vec<&'static str> {
+    next_queue(c, Some("w"))
+        .unwrap()
+        .iter()
+        .filter(|i| i.unit.as_deref() == Some(unit))
+        .map(|i| i.category)
+        .collect()
+}
+
+#[test]
+fn next_ignores_a_landing_of_an_earlier_head() {
+    let (_d, c) = setup();
+    let run = code_unit_ready(&c, "u", "h1");
+    let landed = LandingInput {
+        run_id: &run.id,
+        rung: LandingRung::Landed,
+        base_sha: None,
+        source_sha: Some("h1"),
+        landed_base_sha: None,
+        landed_sha: None,
+    };
+    landing_record(&c, &landed).unwrap();
+    assert_eq!(next_categories(&c, "u"), ["ready_to_close"]);
+
+    run_reobserve(&c, &run.id, "h2", None, Some(true)).unwrap();
+    assert_eq!(next_categories(&c, "u"), ["needs_landing"]);
+}
+
+#[test]
+fn next_does_not_restart_a_unit_whose_run_is_unknown() {
+    let (_d, c) = setup();
+    add(&c, "u", UnitKind::Work);
+    let run = reserve(&c, Some("u"), RunKind::Work, None);
+    run_settle(&c, &run.id, &RunSettle::new(RunStatus::Unknown)).unwrap();
+    assert_eq!(next_categories(&c, "u"), ["unknown_run"]);
+
+    run_settle(&c, &run.id, &RunSettle::new(RunStatus::Cancelled)).unwrap();
+    assert_eq!(next_categories(&c, "u"), ["ready_unit"]);
+}
+
+thread_local! {
+    /// Another connection, and what it runs just before the traced one takes the write lock.
+    static RIVAL: RefCell<Option<(Connection, &'static str)>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` while a rival writer executes `sql` between its first read and its transaction.
+fn with_rival<T>(
+    d: &TempDir,
+    c: &mut Connection,
+    sql: &'static str,
+    f: impl Fn(&Connection) -> T,
+) -> T {
+    let rival = open_db(&d.path().join("mu3.db")).unwrap();
+    RIVAL.set(Some((rival, sql)));
+    c.trace(Some(|traced| {
+        if traced.starts_with("BEGIN") {
+            if let Some((rival, sql)) = RIVAL.take() {
+                rival.execute_batch(sql).unwrap();
+            }
+        }
+    }));
+    let out = f(c);
+    c.trace(None);
+    assert!(RIVAL.take().is_none(), "the rival writer never ran");
+    out
+}
+
+#[test]
+fn unit_state_reports_the_status_it_actually_replaced() {
+    let (d, mut c) = setup();
+    add(&c, "u", UnitKind::Work);
+    let out = with_rival(&d, &mut c, "UPDATE units SET status = 'active'", |c| {
+        state(c, "u", UnitStatus::Parked).unwrap()
+    });
+    assert_eq!((out.from, out.changed), (UnitStatus::Active, true));
+
+    // The rival already made the same change.
+    let out = with_rival(&d, &mut c, "UPDATE units SET status = 'open'", |c| {
+        state(c, "u", UnitStatus::Open).unwrap()
+    });
+    assert_eq!((out.from, out.changed), (UnitStatus::Open, false));
 }

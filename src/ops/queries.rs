@@ -31,6 +31,18 @@ fn target_workstreams(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<Wo
     }
 }
 
+/// Is the run's latest landing solid *for its current head*? `run reobserve` moves the head and
+/// leaves the rows of earlier heads behind.
+fn has_solid_landing(
+    conn: &Connection,
+    unit_id: i64,
+    run_id: &str,
+    head_sha: Option<&str>,
+) -> Result<bool> {
+    Ok(landing_latest(conn, unit_id, Some(run_id))?
+        .is_some_and(|l| l.rung.is_solid() && l.source_sha.as_deref() == head_sha))
+}
+
 fn stuck_cutoff() -> String {
     (chrono::Utc::now() - chrono::Duration::seconds(STUCK_RESERVED_SECS))
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -175,7 +187,7 @@ pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextIt
         ))?;
         let units = qall(&mut stmt, [ws.id], unit_row)?;
         for u in units {
-            let (v, _targets) = unit_db_checks(conn, &u)?;
+            let (v, targets) = unit_db_checks(conn, &u)?;
             let has_done_run: bool = conn
                 .prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM runs WHERE unit_id = ?1 AND status = 'done')",
@@ -189,19 +201,12 @@ pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextIt
                 || (u.kind == UnitKind::Goal && has_blockers);
             if v.is_empty() && evidence_of_work {
                 ready_close.insert(u.id);
-                let needs_landing = if u.deliverable == Deliverable::Code {
-                    let has_landed: bool = conn
-                        .prepare_cached(
-                            "SELECT EXISTS(SELECT 1 FROM landings
-                         WHERE workstream_id = ?3 AND unit_id = ?1 AND run_id = ?2
-                           AND rung IN ('landed','attested'))",
-                        )?
-                        .query_row(params![u.id, u.current_run_id, u.workstream_id], |r| {
-                            r.get(0)
-                        })?;
-                    !has_landed
-                } else {
-                    false
+                // A code unit that passes has its current run among the landing targets.
+                let needs_landing = match targets.iter().find(|(t, _)| t.id == u.id) {
+                    Some((_, run)) => {
+                        !has_solid_landing(conn, u.id, &run.id, run.head_sha.as_deref())?
+                    }
+                    None => false,
                 };
                 if needs_landing {
                     items.push(NextItem {
@@ -280,7 +285,7 @@ pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextIt
             "SELECT {UNIT_COLS} FROM units WHERE workstream_id = ?1 AND status = 'open'
                AND NOT EXISTS (SELECT 1 FROM edges e JOIN units b ON b.id = e.blocker_id
                                WHERE e.blocked_id = units.id AND b.status NOT IN ('done','rejected','wontfix'))
-               AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.unit_id = units.id AND r.status IN ('reserved','running'))
+               AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.unit_id = units.id AND r.status IN ('reserved','running','unknown'))
                AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.unit_id = units.id AND r.status = 'done' AND r.disposition IS NULL
                                AND (r.kind = 'explore' OR (r.kind = 'work' AND r.wave IS NOT NULL)))
              ORDER BY id"
@@ -445,9 +450,7 @@ pub fn ws_stats(conn: &Connection, ws_name: &str) -> Result<Value> {
             code_units += 1;
             if let Some(cur_id) = u.current_run_id.as_deref() {
                 let cur_head = head_by_run.get(cur_id).copied().flatten();
-                if landing_latest(conn, u.id, Some(cur_id))?
-                    .is_some_and(|l| l.rung.is_solid() && l.source_sha.as_deref() == cur_head)
-                {
+                if has_solid_landing(conn, u.id, cur_id, cur_head)? {
                     solid_units += 1;
                 }
             }

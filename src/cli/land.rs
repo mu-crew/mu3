@@ -26,6 +26,25 @@ pub(crate) fn land_ctx(conn: &Connection, ws_name: &str, local_id: &str) -> Resu
     Ok(LandCtx { ws, unit, run })
 }
 
+/// The row for a rung that was evaluated on `run` as loaded, so `landing_record` can refuse it if
+/// the run's head has moved since. `attestation` is what proved the `attested` rung: any other
+/// rung says nothing about it, so it must not be stored there.
+fn landing_input<'a>(
+    run: &'a Run,
+    rung: LandingRung,
+    attestation: Option<&'a (String, String)>,
+) -> LandingInput<'a> {
+    let attestation = attestation.filter(|_| rung == LandingRung::Attested);
+    LandingInput {
+        run_id: &run.id,
+        rung,
+        base_sha: run.base_sha.as_deref(),
+        source_sha: run.head_sha.as_deref(),
+        landed_base_sha: attestation.map(|(b, _)| b.as_str()),
+        landed_sha: attestation.map(|(_, s)| s.as_str()),
+    }
+}
+
 pub(crate) fn land_check(ctx: &Ctx, a: &LandCheckArgs) -> Result<Out> {
     let conn = &ctx.conn;
     let lc = land_ctx(conn, &a.ws, &a.local_id)?;
@@ -40,16 +59,7 @@ pub(crate) fn land_check(ctx: &Ctx, a: &LandCheckArgs) -> Result<Out> {
             input.attestation_refs(),
         )?
     } else {
-        (
-            git::evaluate_landing(
-                &input.repo,
-                target_ref,
-                input.base,
-                input.head,
-                input.attestation_refs(),
-            )?,
-            None,
-        )
+        (input.evaluate(target_ref)?, None)
     };
     let do_record = a.record || a.close;
     let mut recorded: Option<Landing> = None;
@@ -109,8 +119,7 @@ pub(crate) fn land_check(ctx: &Ctx, a: &LandCheckArgs) -> Result<Out> {
             Ok(check.rung.is_solid())
         };
         if a.close {
-            // Check Close Guard BEFORE writing a landing row so a refused `--close` never
-            // leaves a partial landing mutation behind.
+            // Report every Close Guard violation up front, in the `--dry-run` shape.
             let dry = ops::unit_state(
                 conn,
                 &a.ws,
@@ -130,32 +139,14 @@ pub(crate) fn land_check(ctx: &Ctx, a: &LandCheckArgs) -> Result<Out> {
                 ));
             }
         }
-        let persist_att = if check.rung == LandingRung::Attested {
-            input.attestation
-        } else {
-            None
-        };
-        recorded = Some(ops::landing_record(
-            conn,
-            &LandingInput {
-                run_id: &lc.run.id,
-                rung: check.rung,
-                base_sha: lc.run.base_sha.as_deref(),
-                source_sha: lc.run.head_sha.as_deref(),
-                landed_base_sha: persist_att.as_ref().map(|(b, _)| b.as_str()),
-                landed_sha: persist_att.as_ref().map(|(_, s)| s.as_str()),
-            },
-        )?);
+        let landing = landing_input(&lc.run, check.rung, input.attestation.as_ref());
         if a.close {
-            let out = ops::unit_state(
-                conn,
-                &a.ws,
-                &a.local_id,
-                UnitStatus::Done,
-                StateOpts::default(),
-                live,
-            )?;
+            let (out, landing) =
+                ops::unit_close_with_landing(conn, &a.ws, &a.local_id, &landing, live)?;
+            recorded = landing;
             closed_outcome = Some(out);
+        } else {
+            recorded = Some(ops::landing_record(conn, &landing)?);
         }
     }
 
@@ -238,8 +229,10 @@ pub(crate) fn land_record(ctx: &Ctx, a: &LandRecordArgs) -> Result<Out> {
         }
         _ => None,
     };
-    let check = eval_landing(conn, &lc.ws, &lc.run, supplied.clone())?;
-    if supplied.is_some() && !check.rung.is_solid() {
+    let has_supplied = supplied.is_some();
+    let input = landing_inputs(conn, &lc.ws, &lc.run, supplied)?;
+    let check = input.evaluate(&lc.ws.target_ref)?;
+    if has_supplied && !check.rung.is_solid() {
         return Err(guard(
             "ATTESTATION_REJECTED",
             format!(
@@ -249,23 +242,9 @@ pub(crate) fn land_record(ctx: &Ctx, a: &LandRecordArgs) -> Result<Out> {
             json!({ "rung": check.rung, "detail": check.detail, "landed_base_sha": a.landed_base_sha, "landed_sha": a.landed_sha }),
         ));
     }
-    let persist_att = supplied.clone().or_else(|| {
-        if check.rung == LandingRung::Attested {
-            recorded_attestation(conn, &lc.run.id).ok().flatten()
-        } else {
-            None
-        }
-    });
     let landing = ops::landing_record(
         conn,
-        &LandingInput {
-            run_id: &lc.run.id,
-            rung: check.rung,
-            base_sha: None,
-            source_sha: None,
-            landed_base_sha: persist_att.as_ref().map(|(b, _)| b.as_str()),
-            landed_sha: persist_att.as_ref().map(|(_, s)| s.as_str()),
-        },
+        &landing_input(&lc.run, check.rung, input.attestation.as_ref()),
     )?;
     let next = if check.rung.is_solid() {
         vec![

@@ -1,3 +1,7 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, TryLockError};
+use std::os::unix::ffi::OsStrExt;
+
 use super::*;
 
 // ===========================================================================
@@ -68,7 +72,10 @@ pub(crate) fn managed_wt_path(ctx: &Ctx, ws_name: &str, local_id: &str) -> Resul
 /// - `u` is `rejected` or `wontfix`, OR
 /// - `u.deliverable == Deliverable::None` and `u.status == Done`, OR
 /// - `observed_head` is already an ancestor of `ws.target_ref`, OR
-/// - `u`'s current run has a solid landing whose `source_sha` (or `landed_sha`) matches `observed_head`.
+/// - the landing ladder, run now on `observed_head` with the attestation recorded for `u`'s
+///   current run, is solid: the same patch is on the target as another commit. The recorded row
+///   only says where to look. Its rung may come from an older version, and the target may have
+///   been rewound since.
 pub(crate) fn unit_is_safely_removable(
     conn: &Connection,
     repo: &Path,
@@ -86,21 +93,69 @@ pub(crate) fn unit_is_safely_removable(
         return Ok(true);
     }
     if let Some(cur_id) = u.current_run_id.as_deref() {
-        if let Some(l) = ops::landing_latest(conn, u.id, Some(cur_id))? {
-            if l.rung.is_solid()
-                && (l.source_sha.as_deref() == Some(observed_head)
-                    || l.landed_sha.as_deref() == Some(observed_head))
-            {
-                return Ok(true);
-            }
+        let run = ops::run_get(conn, cur_id)?;
+        if let (Some(base), Some((landed_base, landed))) =
+            (&run.base_sha, recorded_attestation(conn, cur_id)?)
+        {
+            let check = git::evaluate_landing(
+                repo,
+                &ws.target_ref,
+                base,
+                observed_head,
+                Some((&landed_base, &landed)),
+            );
+            return Ok(check.is_ok_and(|c| c.rung.is_solid()));
         }
     }
     Ok(false)
 }
 
+/// The canonical root of the checkout that contains `path`, which is what checkouts are locked,
+/// recorded and compared by. Just the canonical `path` when git finds no checkout there; `None` when
+/// nothing is there at all.
+pub(crate) fn checkout_root(path: &Path) -> Option<PathBuf> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    Some(git::worktree_root(&canon).unwrap_or(canon))
+}
+
+/// Do both paths lie in the same checkout? Paths that do not exist are compared as given.
+pub(crate) fn same_checkout(a: &Path, b: &Path) -> bool {
+    let root = |p: &Path| checkout_root(p).unwrap_or_else(|| p.to_path_buf());
+    path_string(a) == path_string(b) || root(a) == root(b)
+}
+
+/// The advisory lock file for `key` in `<state>/<dir>`. The kernel drops a lock when the process
+/// ends. Lock files are never deleted: that would let two processes lock different files.
+pub(crate) fn lock_file(ctx: &Ctx, dir: &str, key: &[u8]) -> Result<File> {
+    let db = std::fs::canonicalize(&ctx.db_path)?;
+    let dir = db.parent().unwrap_or_else(|| Path::new("/")).join(dir);
+    std::fs::create_dir_all(&dir)?;
+    Ok(File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(sha256_hex(key)))?)
+}
+
+/// The lock file for the checkout at `root` (see [`checkout_root`]). `run bind` holds the lock from
+/// observing a checkout until the run is recorded, `wt rm` and `wt prune` from their checks until the
+/// checkout is gone, so neither acts on what the other is changing.
+fn checkout_lock_file(ctx: &Ctx, root: &Path) -> Result<File> {
+    lock_file(ctx, "worktree-locks", root.as_os_str().as_bytes())
+}
+
+/// Waits for the lock on the checkout at `root`; hold the returned file to keep it. The checkout may
+/// be gone by the time the lock is granted.
+pub(crate) fn lock_checkout(ctx: &Ctx, root: &Path) -> Result<File> {
+    let file = checkout_lock_file(ctx, root)?;
+    file.lock()?;
+    Ok(file)
+}
+
 pub(crate) fn wt_add(ctx: &Ctx, a: &WtAddArgs) -> Result<Out> {
     let conn = &ctx.conn;
     let ws = ops::ws_get(conn, &a.ws)?;
+    ops::require_ws_not_archived(&ws)?;
     let unit = ops::unit_get(conn, &a.ws, &a.local_id)?;
     let repo = ws_repo(&ws)?;
     let wt_path = match &a.dir {
@@ -140,6 +195,7 @@ pub(crate) fn wt_add(ctx: &Ctx, a: &WtAddArgs) -> Result<Out> {
 pub(crate) fn wt_rm(ctx: &Ctx, a: &WtRmArgs) -> Result<Out> {
     let conn = &ctx.conn;
     let ws = ops::ws_get(conn, &a.ws)?;
+    ops::require_ws_not_archived(&ws)?;
     let unit = ops::unit_get(conn, &a.ws, &a.local_id)?;
     let repo = ws_repo(&ws)?;
     if a.force && a.reason.as_deref().map(str::trim).unwrap_or("").is_empty() {
@@ -162,8 +218,8 @@ pub(crate) fn wt_rm(ctx: &Ctx, a: &WtRmArgs) -> Result<Out> {
             raw_wt_path.display()
         )));
     }
-    let wt_path = std::fs::canonicalize(&raw_wt_path).unwrap_or(raw_wt_path);
-    if let Ok(main_wt) = git::main_worktree_path(&repo) {
+    let wt_path = checkout_root(&raw_wt_path).unwrap_or(raw_wt_path);
+    if let Ok(main_wt) = git::worktree_root(&repo) {
         if wt_path == main_wt {
             return Err(guard(
                 "MAIN_WORKTREE",
@@ -175,7 +231,26 @@ pub(crate) fn wt_rm(ctx: &Ctx, a: &WtRmArgs) -> Result<Out> {
             ));
         }
     }
+    let _lock = lock_checkout(ctx, &wt_path)?;
+    let unit = ops::unit_get(conn, &a.ws, &a.local_id)?;
     if !a.force {
+        let spellings = recorded_spellings(&wt_path, &moved_worktrees(conn)?);
+        let runs = in_flight_runs(conn, &spellings)?;
+        if !runs.is_empty() {
+            return Err(guard(
+                "RUNS_IN_FLIGHT",
+                format!(
+                    "worktree {} is used by {} in-flight run(s) (settle them, or pass --force --reason to remove anyway)",
+                    wt_path.display(),
+                    runs.len()
+                ),
+                json!({
+                    "unit": unit.local_id,
+                    "path": path_string(&wt_path),
+                    "runs": runs,
+                }),
+            ));
+        }
         let obs = git::observe_worktree(&wt_path)?;
         if obs.dirty {
             return Err(guard(
@@ -232,62 +307,115 @@ pub(crate) fn wt_rm(ctx: &Ctx, a: &WtRmArgs) -> Result<Out> {
     )
 }
 
-pub(crate) fn wt_prune(ctx: &Ctx, a: &WtPruneArgs) -> Result<Out> {
-    let conn = &ctx.conn;
-    let ws = ops::ws_get(conn, &a.ws)?;
-    let repo = ws_repo(&ws)?;
-    let main_wt = git::main_worktree_path(&repo).ok();
-    let managed_root_raw = managed_wt_root(ctx, &ws.name)?;
-    let managed_root = std::fs::canonicalize(&managed_root_raw).unwrap_or(managed_root_raw);
-    let units = ops::unit_list(conn, &ws.name, None)?;
-    let runs = ops::run_worktrees(conn, ws.id)?;
+/// Recorded worktree paths that now resolve to another path, e.g. because a parent directory was
+/// moved and symlinked, grouped by canonical path so lookups per checkout root are O(log N + k).
+fn moved_worktrees(conn: &Connection) -> Result<BTreeMap<PathBuf, Vec<String>>> {
+    let mut moved: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for p in ops::recorded_worktrees(conn)? {
+        let Some(abs) = abs_path(Path::new(&p)).ok() else {
+            continue;
+        };
+        let Some(canon) = std::fs::canonicalize(abs).ok() else {
+            continue;
+        };
+        if canon != Path::new(&p) {
+            moved.entry(canon).or_default().push(p);
+        }
+    }
+    Ok(moved)
+}
 
-    // Collect every canonical path referenced by an in-flight run so we never delete an active tree.
-    let mut active_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    // Map canonical path -> all units referencing it (via runs or managed dir).
-    let mut owners: std::collections::HashMap<PathBuf, Vec<&Unit>> =
-        std::collections::HashMap::new();
-    let unit_by_id: std::collections::HashMap<i64, &Unit> =
-        units.iter().map(|u| (u.id, u)).collect();
+/// Every spelling under which runs may have recorded the checkout at `root` or a directory in it.
+fn recorded_spellings(root: &Path, moved: &BTreeMap<PathBuf, Vec<String>>) -> Vec<String> {
+    let mut spellings = vec![path_string(root)];
+    for (canon, recorded) in moved.range(root.to_path_buf()..) {
+        if !canon.starts_with(root) {
+            break;
+        }
+        spellings.extend(recorded.iter().cloned());
+    }
+    spellings
+}
 
-    for r in &runs {
-        if let Ok(abs) = abs_path(Path::new(&r.worktree_path)) {
-            let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
-            if r.status.is_blocking() {
-                active_paths.insert(canon.clone());
+/// The in-flight runs, of any workstream, that use one of `spellings`.
+fn in_flight_runs(conn: &Connection, spellings: &[String]) -> Result<Vec<String>> {
+    let mut runs = Vec::new();
+    let mut seen = HashSet::new();
+    for path in spellings {
+        for run in ops::in_flight_runs_within(conn, path)? {
+            // Spellings can overlap, e.g. a moved checkout and a directory in it.
+            if seen.insert(run.clone()) {
+                runs.push(run);
             }
-            if let Some(u) = r.unit_id.and_then(|id| unit_by_id.get(&id).copied()) {
-                let list = owners.entry(canon).or_default();
-                if !list.iter().any(|x| x.id == u.id) {
-                    list.push(u);
-                }
-            }
+        }
+    }
+    Ok(runs)
+}
+
+/// How the units of a workstream refer to one checkout.
+struct CheckoutUse {
+    /// The unit that `wt prune` reports the checkout under.
+    primary_unit: String,
+    /// Units whose managed directory this is, with or without a run.
+    managed_by: Vec<String>,
+}
+
+/// The existing checkouts that units of `ws` refer to (via runs or managed dir), by root.
+fn unit_checkouts(ctx: &Ctx, ws: &Workstream) -> Result<BTreeMap<PathBuf, CheckoutUse>> {
+    let units = ops::unit_list(&ctx.conn, &ws.name, None)?;
+    let local_ids: HashMap<i64, &str> = units.iter().map(|u| (u.id, u.local_id.as_str())).collect();
+    let mut checkouts: BTreeMap<PathBuf, CheckoutUse> = BTreeMap::new();
+    let new_use = |unit: &str| CheckoutUse {
+        primary_unit: unit.to_string(),
+        managed_by: vec![],
+    };
+    let mut seen = HashSet::new();
+    for r in ops::run_worktrees(&ctx.conn, ws.id)? {
+        let Some(unit) = r.unit_id.and_then(|id| local_ids.get(&id)) else {
+            continue;
+        };
+        let Ok(path) = abs_path(Path::new(&r.worktree_path)) else {
+            continue;
+        };
+        // Resolving a path runs git, so do it once per path.
+        if !seen.insert(r.worktree_path) {
+            continue;
+        }
+        if let Some(root) = checkout_root(&path) {
+            checkouts.entry(root).or_insert_with(|| new_use(unit));
         }
     }
     for u in &units {
-        if let Ok(managed) = managed_wt_path(ctx, &ws.name, &u.local_id) {
-            if managed.is_dir() {
-                let canon = std::fs::canonicalize(&managed).unwrap_or(managed);
-                let list = owners.entry(canon).or_default();
-                if !list.iter().any(|x| x.id == u.id) {
-                    list.push(u);
-                }
-            }
+        let Ok(managed) = managed_wt_path(ctx, &ws.name, &u.local_id) else {
+            continue;
+        };
+        if let Some(root) = checkout_root(&managed).filter(|_| managed.is_dir()) {
+            let entry = checkouts
+                .entry(root)
+                .or_insert_with(|| new_use(&u.local_id));
+            entry.managed_by.push(u.local_id.clone());
         }
     }
+    Ok(checkouts)
+}
 
-    let mut ordered_paths: Vec<PathBuf> = owners.keys().cloned().collect();
-    ordered_paths.sort();
+pub(crate) fn wt_prune(ctx: &Ctx, a: &WtPruneArgs) -> Result<Out> {
+    let conn = &ctx.conn;
+    let ws = ops::ws_get(conn, &a.ws)?;
+    if !a.dry_run {
+        ops::require_ws_not_archived(&ws)?;
+    }
+    let repo = ws_repo(&ws)?;
+    let main_wt = git::worktree_root(&repo).ok();
+    let managed_root_raw = managed_wt_root(ctx, &ws.name)?;
+    let managed_root = std::fs::canonicalize(&managed_root_raw).unwrap_or(managed_root_raw);
 
     let mut removed: Vec<Value> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
 
-    for canon in ordered_paths {
-        if !canon.exists() {
-            continue;
-        }
-        let path_owners = &owners[&canon];
-        let primary_unit = path_owners[0].local_id.as_str();
+    let moved = moved_worktrees(conn)?;
+    for (canon, used) in unit_checkouts(ctx, &ws)? {
+        let primary_unit = used.primary_unit.as_str();
 
         if main_wt.as_ref().is_some_and(|m| m == &canon) {
             skipped.push(json!({
@@ -305,7 +433,30 @@ pub(crate) fn wt_prune(ctx: &Ctx, a: &WtPruneArgs) -> Result<Out> {
             }));
             continue;
         }
-        if active_paths.contains(&canon) {
+        // Runs and units may have changed while earlier checkouts were handled. From here on they
+        // are read under the lock, which keeps `run bind` away until this checkout is dealt with.
+        let _lock = if a.dry_run {
+            None
+        } else {
+            let file = checkout_lock_file(ctx, &canon)?;
+            match file.try_lock() {
+                Ok(()) => Some(file),
+                Err(TryLockError::WouldBlock) => {
+                    skipped.push(json!({
+                        "unit": primary_unit,
+                        "path": path_string(&canon),
+                        "reason": "locked",
+                    }));
+                    continue;
+                }
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        };
+        if !canon.exists() {
+            continue;
+        }
+        let spellings = recorded_spellings(&canon, &moved);
+        if !in_flight_runs(conn, &spellings)?.is_empty() {
             skipped.push(json!({
                 "unit": primary_unit,
                 "path": path_string(&canon),
@@ -333,8 +484,18 @@ pub(crate) fn wt_prune(ctx: &Ctx, a: &WtPruneArgs) -> Result<Out> {
             }));
             continue;
         }
+        let mut owners: Vec<Unit> = Vec::new();
+        for path in &spellings {
+            owners.extend(ops::units_within(conn, ws.id, path)?);
+        }
+        for local_id in &used.managed_by {
+            owners.push(ops::unit_get(conn, &ws.name, local_id)?);
+        }
+        if owners.is_empty() {
+            continue;
+        }
         let mut blocking_owner: Option<&str> = None;
-        for u in path_owners {
+        for u in &owners {
             if !unit_is_safely_removable(conn, &repo, &ws, u, &obs.head_sha)? {
                 blocking_owner = Some(u.local_id.as_str());
                 break;

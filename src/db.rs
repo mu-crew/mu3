@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -258,6 +259,11 @@ const LOOKUP_INDEXES: &[(&str, &str)] = &[
         "CREATE INDEX IF NOT EXISTS idx_events_ws_human_needed
            ON events(workstream_id) WHERE kind = 'human_needed'",
     ),
+    (
+        "idx_runs_worktree",
+        "CREATE INDEX IF NOT EXISTS idx_runs_worktree
+           ON runs(worktree_path) WHERE worktree_path IS NOT NULL",
+    ),
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -266,15 +272,23 @@ const INDEX_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 /// `next` / `status` / Close Guard cycle through more distinct statements than rusqlite's default 16.
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 
+/// `$MU3_DB`, else `$XDG_STATE_HOME/mu3/mu3.db`, else `~/.local/state/mu3/mu3.db`. An empty
+/// variable counts as unset (SQLite would open a throwaway database for an empty path), and
+/// non-UTF-8 paths are used as they are.
 pub fn default_db_path() -> PathBuf {
-    if let Ok(p) = std::env::var("MU3_DB") {
-        return PathBuf::from(p);
+    let env_path = |name: &str| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(p) = env_path("MU3_DB") {
+        return p;
     }
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-        return PathBuf::from(xdg).join("mu3").join("mu3.db");
+    if let Some(xdg) = env_path("XDG_STATE_HOME") {
+        return xdg.join("mu3").join("mu3.db");
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
+    env_path("HOME")
+        .unwrap_or_else(|| PathBuf::from("."))
         .join(".local")
         .join("state")
         .join("mu3")
@@ -357,6 +371,31 @@ fn create_indexes(conn: &Connection, ddl: &[&str]) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// Suffixes duplicate column names (e.g. `SELECT u.kind, r.kind`) with `_2`, `_3`, ... so JSON
+/// object keys never silently overwrite each other. A suffixed name that is also the real name of
+/// any column is skipped.
+fn unique_column_names(raw: &[&str]) -> Vec<String> {
+    let real: HashSet<&str> = raw.iter().copied().collect();
+    let mut used: HashSet<String> = HashSet::new();
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    raw.iter()
+        .map(|&name| {
+            let n = seen.entry(name).or_insert(0);
+            *n += 1;
+            let mut unique = name.to_string();
+            if *n > 1 {
+                unique = format!("{name}_{n}");
+                while real.contains(unique.as_str()) || used.contains(&unique) {
+                    *n += 1;
+                    unique = format!("{name}_{n}");
+                }
+            }
+            used.insert(unique.clone());
+            unique
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 pub struct SqlQueryOutput {
     pub rows: Vec<Value>,
@@ -423,22 +462,7 @@ pub fn query_readonly_sql(path: &Path, sql: &str, all: bool) -> Result<SqlQueryO
         ));
     }
     let mut stmt = stmt;
-    // Disambiguate duplicate column names (e.g. `SELECT u.kind, r.kind`) so JSON
-    // object keys never silently overwrite earlier columns.
-    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let col_names: Vec<String> = stmt
-        .column_names()
-        .iter()
-        .map(|s| {
-            let count = seen.entry((*s).to_string()).or_insert(0);
-            *count += 1;
-            if *count == 1 {
-                (*s).to_string()
-            } else {
-                format!("{s}_{count}")
-            }
-        })
-        .collect();
+    let col_names = unique_column_names(&stmt.column_names());
     let limit = if all {
         MAX_SQL_LIMIT
     } else {

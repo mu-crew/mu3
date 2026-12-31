@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `mu3 wt rm` and `mu3 wt prune` no longer delete unlanded commits after `mu3 land record` was given
+  a `--landed-sha` it did not need. Such a SHA is no longer stored, and rows that already have one
+  are not trusted.
+- `mu3 wt rm` and `mu3 wt prune` verify a recorded `attested` landing again before they rely on it.
+- `mu3 wt prune` keeps worktrees that an in-flight run of another workstream is using.
+- `mu3 run bind` can no longer bind a checkout that `mu3 wt prune` or `mu3 wt rm` is deleting, and
+  `wt prune` notices runs and units that changed after it started.
+- `mu3 run bind`, `wt rm` and `wt prune` treat a directory inside a checkout as the whole checkout, so
+  a run bound to a subdirectory protects it, and `run bind` records the checkout's root.
+- `mu3 wt rm` without `--force` refuses with `RUNS_IN_FLIGHT` while a run is using the worktree.
+- `mu3 wt prune` no longer reloads every unit and run for each worktree. Existing databases gain a
+  lookup index on open; `user_version` is unchanged.
+- `mu3 wt add`, `wt rm` and `wt prune` refuse an archived workstream before they change git, not after.
+- `mu3 wt add` validates `--from`, and ignores replace refs and grafts, so it checks out the commit
+  it reports.
+- Git filter drivers whose name contains `=` or is not UTF-8 are disabled like all others. For
+  names with `=`, that needs Git 2.31; older versions are refused with `GIT_TOO_OLD`.
+- `mu3 land record` and `mu3 run dispose` refuse with `HEAD_MISMATCH` when the run's head moves
+  while they verify it.
+- `mu3 land check --close` records the landing and closes the unit in one transaction, so a refused
+  close leaves no landing behind. It refuses when the unit moved to another run in the meantime.
+- `mu3 run settle` and `mu3 run reobserve` refuse when `link.fetch` moved the target ref or did not
+  leave the head at `refs/mu3/<run_id>`, and keep refusing while the target ref still contains a
+  head put there by such a fetch. They wait for a concurrent `mu3 run fetch` of the same run to be
+  verified.
+- `mu3 run reserve` refuses workspaces that are not active or belong to another workstream.
+- Concurrent `mu3 run bind` calls can no longer leave a run with one workspace's ID and another's head.
+- `mu3 next` no longer suggests closing a unit based on the landing of an earlier head, or starting
+  a new run on a unit whose current run is `unknown`.
+- `mu3 unit state` reports the `from` status it actually replaced.
+- An empty `MU3_DB` or `XDG_STATE_HOME` counts as unset, and non-UTF-8 values are used as given.
+- `mu3 sql` keeps every column when a generated name such as `kind_2` is also a real column name.
+- `--request-id` tells non-UTF-8 parameters apart instead of replaying the wrong response.
+- `mu3` exits non-zero, with an `OUTPUT_FAILED` envelope on stderr, when writing its result to
+  the stdout it was given fails.
+
 ## 0.2.6
 
 ### Changed

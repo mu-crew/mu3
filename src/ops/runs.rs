@@ -83,6 +83,9 @@ pub fn run_reserve(conn: &Connection, args: &RunReserve<'_>) -> Result<Run> {
         }
         None => None,
     };
+    if let Some(id) = args.workspace_id {
+        require_workspace_active(&workspace_get(&tx, id)?, ws.id)?;
+    }
     let id = uuid::Uuid::new_v4().to_string();
     tx.execute(
         "INSERT INTO runs (id, workstream_id, unit_id, wave, workspace_id, kind, placement, harness, host_id, env_id,
@@ -172,6 +175,39 @@ pub fn run_worktrees(conn: &Connection, ws_id: i64) -> Result<Vec<RunWorktree>> 
     })
 }
 
+/// Every distinct worktree path recorded by a run of *any* workstream.
+pub fn recorded_worktrees(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt =
+        conn.prepare("SELECT DISTINCT worktree_path FROM runs WHERE worktree_path IS NOT NULL")?;
+    qall(&mut stmt, [], |r| r.get(0))
+}
+
+/// Matches runs that recorded the directory `?1` or anything below it (`'0'` follows `'/'`), as
+/// ranges that `idx_runs_worktree` can answer.
+const WORKTREE_WITHIN: &str =
+    "(worktree_path = ?1 OR (worktree_path > ?1 || '/' AND worktree_path < ?1 || '0'))";
+
+/// IDs of the in-flight runs of *any* workstream (a checkout can be shared) in directory `path`.
+pub fn in_flight_runs_within(conn: &Connection, path: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT id FROM runs
+         WHERE status IN ('reserved','running','unknown') AND {WORKTREE_WITHIN}
+         ORDER BY created_at, id"
+    ))?;
+    qall(&mut stmt, [path], |r| r.get(0))
+}
+
+/// The workstream's units with a run in directory `path`.
+pub fn units_within(conn: &Connection, ws_id: i64, path: &str) -> Result<Vec<Unit>> {
+    // The unary `+` keeps SQLite from walking all runs of the workstream instead.
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {UNIT_COLS} FROM units WHERE id IN (
+           SELECT unit_id FROM runs WHERE +workstream_id = ?2 AND {WORKTREE_WITHIN})
+         ORDER BY id"
+    ))?;
+    qall(&mut stmt, params![path, ws_id], unit_row)
+}
+
 /// Loads a run plus its workstream/unit and enforces the shared
 /// "closed workstream / done unit" refusals for run mutations.
 fn load_run_ctx(
@@ -198,7 +234,8 @@ pub struct RunBind<'a> {
     pub external_run_id: Option<&'a str>,
     pub external_thread_id: Option<&'a str>,
     pub session_ref: Option<&'a str>,
-    /// Attached only while the run has no workspace yet (never rebinds).
+    /// The workspace `worktree_path` / `branch` / `head_sha` were observed in, if any. Attached
+    /// while the run has none yet; a run that is on another workspace refuses the bind.
     pub workspace_id: Option<&'a str>,
     pub worktree_path: Option<&'a str>,
     pub branch: Option<&'a str>,
@@ -210,6 +247,14 @@ pub struct RunBind<'a> {
     pub harness: Option<Harness>,
     pub provider: Option<&'a str>,
     pub model: Option<&'a str>,
+}
+
+pub fn run_workspace_conflict(run_id: &str, existing: &str) -> Mu3Error {
+    refuse(
+        "RUN_WORKSPACE_CONFLICT",
+        format!("run {run_id} is already attached to workspace {existing}"),
+        json!({ "run": run_id, "workspace": existing }),
+    )
 }
 
 /// Binds a reserved run to its external identity and marks it `running`.
@@ -229,6 +274,24 @@ pub fn run_bind(conn: &Connection, run_id: &str, bind: &RunBind<'_>) -> Result<R
             ),
             json!({ "run": run_id, "status": run.status }),
         ));
+    }
+    match run.workspace_id.as_deref() {
+        // The caller observed its SHAs outside this transaction: never mix them with a workspace
+        // that another bind attached in the meantime.
+        Some(existing) => {
+            let observed_elsewhere = match bind.workspace_id {
+                Some(id) => id != existing,
+                None => bind.worktree_path.is_some() || bind.head_sha.is_some(),
+            };
+            if observed_elsewhere {
+                return Err(run_workspace_conflict(run_id, existing));
+            }
+        }
+        None => {
+            if let Some(id) = bind.workspace_id {
+                require_workspace_active(&workspace_get(&tx, id)?, run.workstream_id)?;
+            }
+        }
     }
     let harness_str = bind.harness.as_ref().map(Harness::as_str);
     tx.execute(
@@ -565,16 +628,81 @@ pub fn run_reobserve(
     Ok((updated, prev))
 }
 
+/// A `link.fetch` that put the run's head on the target ref instead of only at `refs/mu3/<run_id>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchRejection {
+    pub head: String,
+    /// Where the target ref was before that fetch.
+    pub before: Option<String>,
+}
+
+/// The run's last rejected fetch, unless it was cleared since.
+pub fn fetch_rejection(conn: &Connection, run: &Run) -> Result<Option<FetchRejection>> {
+    let meta: Option<String> = conn
+        .query_row(
+            "SELECT meta_json FROM events
+             WHERE workstream_id = ?1 AND run_id = ?2 AND kind = 'mutation'
+               AND json_extract(meta_json, '$.op') IN ('fetch_rejected', 'fetch_rejection_cleared')
+             ORDER BY seq DESC LIMIT 1",
+            params![run.workstream_id, run.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let meta = meta.map(|m| parse_json(&m)).unwrap_or_default();
+    let text = |key: &str| meta[key].as_str().map(str::to_string);
+    Ok(text("head").map(|head| FetchRejection {
+        head,
+        before: text("before"),
+    }))
+}
+
+pub fn fetch_rejection_record(
+    conn: &Connection,
+    run: &Run,
+    head: &str,
+    before: Option<&str>,
+) -> Result<()> {
+    log_mutation(
+        conn,
+        run.workstream_id,
+        run.unit_id,
+        Some(&run.id),
+        &format!(
+            "link.fetch of run {} put {head} on the target ref; rejected",
+            run.id
+        ),
+        json!({ "op": "fetch_rejected", "head": head, "before": before }),
+    )?;
+    Ok(())
+}
+
+pub fn fetch_rejection_clear(conn: &Connection, run: &Run) -> Result<()> {
+    log_mutation(
+        conn,
+        run.workstream_id,
+        run.unit_id,
+        Some(&run.id),
+        &format!(
+            "target ref restored after the rejected link.fetch of run {}",
+            run.id
+        ),
+        json!({ "op": "fetch_rejection_cleared" }),
+    )?;
+    Ok(())
+}
+
 /// Records a disposition for a `work|explore` run.
 ///
-/// Callers run any worktree-cleanliness checks (`WORKTREE_GONE`,
-/// `STATUS_UNOBSERVABLE`, dirty/untracked) *before* calling this.
+/// Keeping or deferring a `work` run of a code unit needs the worktree checks (`WORKTREE_GONE`,
+/// `STATUS_UNOBSERVABLE`, dirty/untracked) that callers run *before* calling this. `verified_head`
+/// is the head they checked; if it is not the run's head any more, the disposition is refused.
 pub fn run_dispose(
     conn: &Connection,
     run_id: &str,
     disposition: Disposition,
     reason: &str,
     redispose: bool,
+    verified_head: Option<&str>,
 ) -> Result<Run> {
     let reason = need_reason(Some(reason), "run dispose")?;
     let tx = begin(conn)?;
@@ -631,6 +759,20 @@ pub fn run_dispose(
 
     if run.kind == RunKind::Work {
         if let Some(u) = &unit {
+            if disposition != Disposition::Dropped
+                && run.status == RunStatus::Done
+                && u.deliverable == Deliverable::Code
+                && (verified_head.is_none() || verified_head != run.head_sha.as_deref())
+            {
+                return Err(refuse(
+                    "HEAD_MISMATCH",
+                    format!(
+                        "the checkout of run {run_id} was not checked at its current head {}; retry",
+                        run.head_sha.as_deref().unwrap_or("<none>")
+                    ),
+                    json!({ "run": run_id, "verified_head": verified_head, "run_head": run.head_sha }),
+                ));
+            }
             match disposition {
                 Disposition::Kept => {
                     let winner: Option<String> = tx

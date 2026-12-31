@@ -43,13 +43,7 @@ pub fn event_add(conn: &Connection, ws_name: &str, e: &NewEvent<'_>) -> Result<E
     }
     let tx = begin(conn)?;
     let ws = ws_get(&tx, ws_name)?;
-    if ws.status == WorkstreamStatus::Archived {
-        return Err(refuse(
-            "WORKSTREAM_ARCHIVED",
-            format!("workstream '{ws_name}' is archived"),
-            json!({}),
-        ));
-    }
+    require_ws_not_archived(&ws)?;
     let unit_id = match e.unit_local_id {
         Some(l) => Some(unit_by_local(&tx, ws.id, l)?.id),
         None => None,

@@ -231,6 +231,25 @@ pub fn workspace_get(conn: &Connection, id: &str) -> Result<WorkspaceRecord> {
     .ok_or_else(|| Mu3Error::NotFound(format!("workspace '{id}' not found")))
 }
 
+/// Runs may only attach to an `active` workspace of their own workstream.
+pub fn require_workspace_active(w: &WorkspaceRecord, ws_id: i64) -> Result<()> {
+    if w.workstream_id != ws_id {
+        return Err(refuse(
+            "CROSS_WORKSTREAM",
+            format!("workspace {} belongs to another workstream", w.id),
+            json!({ "workspace": w.id }),
+        ));
+    }
+    if w.state != WorkspaceState::Active {
+        return Err(refuse(
+            "WORKSPACE_NOT_ACTIVE",
+            format!("workspace {} is {}", w.id, w.state),
+            json!({ "workspace": w.id, "state": w.state }),
+        ));
+    }
+    Ok(())
+}
+
 pub fn workspace_list(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<WorkspaceRecord>> {
     let ws_id = match ws_name {
         Some(n) => Some(ws_get(conn, n)?.id),
