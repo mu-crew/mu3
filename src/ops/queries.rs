@@ -563,6 +563,31 @@ pub fn ws_stats(conn: &Connection, ws_name: &str) -> Result<Value> {
     }))
 }
 
+/// Compact overview (default `mu3 status`) and its `counts`: [`status_header`] plus
+/// [`status_units`], with unit counts derived directly from the loaded `units` slice so
+/// `counts.units_total` always agrees with `units.len()` even without an outer read transaction.
+pub fn status_overview(
+    conn: &Connection,
+    ws_name: &str,
+    next_items_count: usize,
+) -> Result<(Value, Value)> {
+    let mut overview = status_header(conn, ws_name, next_items_count)?;
+    let units = status_units(conn, ws_name)?;
+    let mut by_status: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for u in &units {
+        if let Some(status) = u.get("status").and_then(|v| v.as_str()) {
+            *by_status.entry(status.to_string()).or_insert(0) += 1;
+        }
+    }
+    if let Some(counts_obj) = overview.get_mut("counts").and_then(|v| v.as_object_mut()) {
+        counts_obj.insert("units_total".into(), json!(units.len() as i64));
+        counts_obj.insert("units_by_status".into(), json!(by_status));
+    }
+    let counts = overview["counts"].clone();
+    overview.insert("units".into(), json!(units));
+    Ok((Value::Object(overview), counts))
+}
+
 /// `workstream`, `counts` and `sections` of `mu3 status`, computed with aggregate queries only.
 pub fn status_header(
     conn: &Connection,

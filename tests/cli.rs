@@ -237,6 +237,7 @@ fn parse_errors_emit_json_envelope_and_exit_5() {
     ] {
         let r = run_bin(&e, &args);
         assert_eq!(r.code, 5, "{args:?}: {}", r.raw);
+        assert_eq!(r.json["ok"], false, "{args:?}");
         assert_eq!(r.err_code(), "CLI_USAGE", "{args:?}: {}", r.raw);
         assert!(r.json["error"]["message"].as_str().unwrap().len() > 3);
     }
@@ -775,7 +776,8 @@ fn sql_is_read_only() {
         "ATTACH DATABASE ':memory:' AS evil",
         "CREATE TABLE t (x)",
     ] {
-        refused(&e, &["sql", bad], 2, "READONLY_SQL");
+        let r = refused(&e, &["sql", bad], 2, "READONLY_SQL");
+        assert_eq!(r.json["ok"], false, "{bad}");
     }
     // A smuggled second statement is rejected outright and never executed.
     let r = run_bin(&e, &["sql", "SELECT 1; DELETE FROM workstreams"]);

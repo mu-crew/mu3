@@ -552,6 +552,17 @@ fn pick(src: &Value, keys: &[&str]) -> Map<String, Value> {
 }
 
 #[test]
+fn status_overview_is_the_default_status_output() {
+    let (_dir, path) = temp_db();
+    let c = open_db(&path).unwrap();
+    populate(&c);
+    let next_items = next_queue(&c, Some("w")).unwrap().len();
+    let (overview, counts) = status_overview(&c, "w", next_items).unwrap();
+    assert_eq!(overview, mu3(&path, &["status", "--ws", "w"])["data"]);
+    assert_eq!(counts, overview["counts"]);
+}
+
+#[test]
 fn status_counts_agree_with_the_default_units() {
     let (_dir, path) = temp_db();
     populate(&open_db(&path).unwrap());
