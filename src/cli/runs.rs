@@ -168,7 +168,7 @@ pub(crate) fn observe_run(
 pub(crate) fn run_bind(ctx: &Ctx, a: &RunBindArgs) -> Result<Out> {
     let conn = &ctx.conn;
     let run = ops::run_get(conn, &a.run_id)?;
-    let ws = ws_by_row_id(conn, run.workstream_id)?;
+    let ws = ops::ws_by_id(conn, run.workstream_id)?;
 
     let workspace = match &a.workspace_id {
         Some(id) => {
@@ -201,8 +201,9 @@ pub(crate) fn run_bind(ctx: &Ctx, a: &RunBindArgs) -> Result<Out> {
                     .map(PathBuf::from)
                     .filter(|p| p.is_dir());
             let from_managed = if from_prior.is_none() {
-                unit_by_row_id(conn, &ws, uid)?
-                    .and_then(|u| managed_wt_path(ctx, &ws.name, &u.local_id).ok())
+                let u = ops::unit_by_id(conn, uid)?;
+                managed_wt_path(ctx, &ws.name, &u.local_id)
+                    .ok()
                     .filter(|p| p.is_dir())
             } else {
                 None
@@ -261,8 +262,7 @@ pub(crate) fn run_bind(ctx: &Ctx, a: &RunBindArgs) -> Result<Out> {
         provider: a.provider.as_deref(),
         model: a.model.as_deref(),
     };
-    ops::run_bind(conn, &a.run_id, &bind)?;
-    let run = ops::run_get(conn, &a.run_id)?;
+    let run = ops::run_bind(conn, &a.run_id, &bind)?;
     let next = vec![hint!(
         "When the agent finishes, settle the run (mu3 observes head_sha and the diff)";
         "run", "settle", &run.id, "--status", "done"
@@ -497,7 +497,7 @@ pub(crate) fn run_reobserve(ctx: &Ctx, a: &RunReobserveArgs) -> Result<Out> {
             ));
         }
     }
-    let ws = ws_by_row_id(conn, run.workstream_id)?;
+    let ws = ops::ws_by_id(conn, run.workstream_id)?;
     let workspace = match &run.workspace_id {
         Some(id) => Some(ops::workspace_get(conn, id)?),
         None => None,
@@ -563,7 +563,7 @@ pub(crate) fn run_reobserve(ctx: &Ctx, a: &RunReobserveArgs) -> Result<Out> {
     let mut next = vec![];
     if let Some(u) = updated
         .unit_id
-        .and_then(|id| unit_by_row_id(conn, &ws, id).ok().flatten())
+        .and_then(|id| ops::unit_by_id(conn, id).ok())
     {
         next.push(hint!(
             "Reserve a re-review run against the updated head_sha";
@@ -588,7 +588,7 @@ pub(crate) fn run_fetch(ctx: &Ctx, a: &RunIdArgs) -> Result<Out> {
     let _lock = lock_fetch(ctx, &ops::run_get(conn, &a.run_id)?)?;
     // Read under the lock: a settle that just finished may have changed the head.
     let run = ops::run_get(conn, &a.run_id)?;
-    let ws = ws_by_row_id(conn, run.workstream_id)?;
+    let ws = ops::ws_by_id(conn, run.workstream_id)?;
     let Some(head) = run.head_sha.clone() else {
         return Err(guard(
             "RUN_SHAS_MISSING",
@@ -601,10 +601,7 @@ pub(crate) fn run_fetch(ctx: &Ctx, a: &RunIdArgs) -> Result<Out> {
     };
     let fetched = fetch_head(conn, &run, &ws, &head)?;
     let mut next = vec![];
-    if let Some(u) = run
-        .unit_id
-        .and_then(|id| unit_by_row_id(conn, &ws, id).ok().flatten())
-    {
+    if let Some(u) = run.unit_id.and_then(|id| ops::unit_by_id(conn, id).ok()) {
         next.push(
             hint!("Re-run the landing ladder"; "land", "check", "--ws", &ws.name, &u.local_id),
         );
@@ -615,7 +612,7 @@ pub(crate) fn run_fetch(ctx: &Ctx, a: &RunIdArgs) -> Result<Out> {
 pub(crate) fn run_settle(ctx: &Ctx, a: &RunSettleArgs) -> Result<Out> {
     let conn = &ctx.conn;
     let run = ops::run_get(conn, &a.run_id)?;
-    let ws = ws_by_row_id(conn, run.workstream_id)?;
+    let ws = ops::ws_by_id(conn, run.workstream_id)?;
     let must_observe = a.status == RunStatus::Done && run.kind == RunKind::Work;
     if let (Some(bound), Some(given)) = (&run.worktree_path, &a.worktree) {
         if !same_checkout(given, Path::new(bound)) {
@@ -678,7 +675,6 @@ pub(crate) fn run_settle(ctx: &Ctx, a: &RunSettleArgs) -> Result<Out> {
         }
     }
 
-    // 3. Settle.
     let settle = RunSettle {
         status: a.status,
         verdict: a.verdict,
@@ -689,16 +685,12 @@ pub(crate) fn run_settle(ctx: &Ctx, a: &RunSettleArgs) -> Result<Out> {
         head_sha: head.as_deref(),
         has_non_empty_diff: has_diff,
     };
-    let settled = ops::run_settle(conn, &a.run_id, &settle)
+    let run = ops::run_settle(conn, &a.run_id, &settle)
         .map_err(|e| with_diff_cause(e, diff_err.as_deref()))?;
-    let run = ops::run_get(conn, &settled.id)?;
 
     let mut next = vec![];
     if run.status == RunStatus::Done && run.kind == RunKind::Work {
-        if let Some(u) = run
-            .unit_id
-            .and_then(|id| unit_by_row_id(conn, &ws, id).ok().flatten())
-        {
+        if let Some(u) = run.unit_id.and_then(|id| ops::unit_by_id(conn, id).ok()) {
             if run.wave.is_some() {
                 next.push(hint!(
                     "Waved arm: record an explicit disposition";
@@ -712,10 +704,7 @@ pub(crate) fn run_settle(ctx: &Ctx, a: &RunSettleArgs) -> Result<Out> {
         && run.kind == RunKind::Review
         && run.verdict == Some(Verdict::Fail)
     {
-        if let Some(u) = run
-            .unit_id
-            .and_then(|id| unit_by_row_id(conn, &ws, id).ok().flatten())
-        {
+        if let Some(u) = run.unit_id.and_then(|id| ops::unit_by_id(conn, id).ok()) {
             if u.deliverable == Deliverable::Code {
                 next.push(hint!(
                     "Iterative fix: reserve a follow-up work run on the same unit (or apply a small fix and run `mu3 run reobserve`)";
@@ -836,16 +825,13 @@ pub(crate) fn check_dispose_clean(
 pub(crate) fn run_dispose(ctx: &Ctx, a: &RunDisposeArgs) -> Result<Out> {
     let conn = &ctx.conn;
     let run = ops::run_get(conn, &a.run_id)?;
-    let ws = ws_by_row_id(conn, run.workstream_id)?;
+    let ws = ops::ws_by_id(conn, run.workstream_id)?;
     let mut clean = Value::Null;
     if matches!(a.disposition, Disposition::Kept | Disposition::Deferred)
         && run.kind == RunKind::Work
         && run.status == RunStatus::Done
     {
-        if let Some(u) = run
-            .unit_id
-            .and_then(|id| unit_by_row_id(conn, &ws, id).ok().flatten())
-        {
+        if let Some(u) = run.unit_id.and_then(|id| ops::unit_by_id(conn, id).ok()) {
             if u.deliverable == Deliverable::Code {
                 clean = check_dispose_clean(conn, &run, a.allow_dirty)?;
             }
@@ -863,10 +849,7 @@ pub(crate) fn run_dispose(ctx: &Ctx, a: &RunDisposeArgs) -> Result<Out> {
     )?;
     let mut next = vec![];
     if r.disposition == Some(Disposition::Kept) {
-        if let Some(u) = r
-            .unit_id
-            .and_then(|id| unit_by_row_id(conn, &ws, id).ok().flatten())
-        {
+        if let Some(u) = r.unit_id.and_then(|id| ops::unit_by_id(conn, id).ok()) {
             next.push(
                 hint!("Land the winning arm"; "land", "check", "--ws", &ws.name, &u.local_id),
             );

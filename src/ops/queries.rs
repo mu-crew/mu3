@@ -43,12 +43,6 @@ fn has_solid_landing(
         .is_some_and(|l| l.rung.is_solid() && l.source_sha.as_deref() == head_sha))
 }
 
-fn stuck_cutoff() -> String {
-    (chrono::Utc::now() - chrono::Duration::seconds(STUCK_RESERVED_SECS))
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string()
-}
-
 /// Priority-ordered actionable items: (1) unresolved `human_needed`, (2)
 /// undisposed `done` explore / waved work runs, (3) `unknown` or stuck
 /// `reserved` runs, (4) units/workstreams ready to land/close (database-side
@@ -56,7 +50,7 @@ fn stuck_cutoff() -> String {
 /// (5) `open` units whose blockers are all satisfied.
 pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextItem>> {
     let wss = target_workstreams(conn, ws_name)?;
-    let cutoff = stuck_cutoff();
+    let cutoff = utc_in_secs(-STUCK_RESERVED_SECS);
     let mut items: Vec<NextItem> = Vec::new();
 
     // 1. unresolved human_needed
@@ -177,7 +171,6 @@ pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextIt
 
     // 4 & 5. ready to close / ready to start
     let mut ready_close: HashSet<i64> = HashSet::new();
-    let mut ready_items: Vec<NextItem> = Vec::new();
     for ws in &wss {
         if ws.status != WorkstreamStatus::Open {
             continue;
@@ -324,7 +317,7 @@ pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextIt
                     "Unit is unblocked; reserve a run and delegate it",
                 )
             };
-            ready_items.push(NextItem {
+            items.push(NextItem {
                 priority: 5,
                 category: "ready_unit",
                 workstream: ws.name.clone(),
@@ -339,7 +332,6 @@ pub fn next_queue(conn: &Connection, ws_name: Option<&str>) -> Result<Vec<NextIt
             });
         }
     }
-    items.extend(ready_items);
     items.sort_by_key(|i| i.priority); // stable: keeps ws/unit/seq order within a priority
     Ok(items)
 }
@@ -467,7 +459,7 @@ pub fn ws_stats(conn: &Connection, ws_name: &str) -> Result<Value> {
     let mut unit_reviews: HashMap<&str, Vec<Option<Verdict>>> = HashMap::new();
     type KindCounts = HashMap<&'static str, usize>;
     // (provider, model) -> (total, by_kind)
-    let mut model_counts: HashMap<(String, String), (usize, KindCounts)> = HashMap::new();
+    let mut model_counts: HashMap<(&str, &str), (usize, KindCounts)> = HashMap::new();
 
     for r in &runs {
         let kc = runs_by_kind
@@ -492,8 +484,8 @@ pub fn ws_stats(conn: &Connection, ws_name: &str) -> Result<Value> {
             }
         }
 
-        let prov = r.provider.clone().unwrap_or_else(|| "unknown".into());
-        let model = r.model.clone().unwrap_or_else(|| "unknown".into());
+        let prov = r.provider.as_deref().unwrap_or("unknown");
+        let model = r.model.as_deref().unwrap_or("unknown");
         let entry = model_counts
             .entry((prov, model))
             .or_insert_with(|| (0, HashMap::new()));
@@ -516,12 +508,10 @@ pub fn ws_stats(conn: &Connection, ws_name: &str) -> Result<Value> {
     } else {
         None
     };
-    let mut rounds_by_unit: serde_json::Map<String, Value> = serde_json::Map::new();
-    let mut unit_keys: Vec<&str> = unit_reviews.keys().copied().collect();
-    unit_keys.sort_unstable();
-    for k in unit_keys {
-        rounds_by_unit.insert(k.to_string(), json!(unit_reviews[k].len()));
-    }
+    let rounds_by_unit: serde_json::Map<String, Value> = unit_reviews
+        .iter()
+        .map(|(unit, verdicts)| (unit.to_string(), json!(verdicts.len())))
+        .collect();
 
     let mut models_vec: Vec<_> = model_counts.into_iter().collect();
     models_vec.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
@@ -571,31 +561,6 @@ pub fn ws_stats(conn: &Connection, ws_name: &str) -> Result<Value> {
         },
         "models": models_json,
     }))
-}
-
-/// Compact overview (default `mu3 status`) and its `counts`: [`status_header`] plus
-/// [`status_units`], with unit counts derived directly from the loaded `units` slice so
-/// `counts.units_total` always agrees with `units.len()` even without an outer read transaction.
-pub fn status_overview(
-    conn: &Connection,
-    ws_name: &str,
-    next_items_count: usize,
-) -> Result<(Value, Value)> {
-    let mut overview = status_header(conn, ws_name, next_items_count)?;
-    let units = status_units(conn, ws_name)?;
-    let mut by_status: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
-    for u in &units {
-        if let Some(status) = u.get("status").and_then(|v| v.as_str()) {
-            *by_status.entry(status.to_string()).or_insert(0) += 1;
-        }
-    }
-    if let Some(counts_obj) = overview.get_mut("counts").and_then(|v| v.as_object_mut()) {
-        counts_obj.insert("units_total".into(), json!(units.len() as i64));
-        counts_obj.insert("units_by_status".into(), json!(by_status));
-    }
-    let counts = overview["counts"].clone();
-    overview.insert("units".into(), json!(units));
-    Ok((Value::Object(overview), counts))
 }
 
 /// `workstream`, `counts` and `sections` of `mu3 status`, computed with aggregate queries only.

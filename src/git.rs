@@ -139,10 +139,6 @@ const DIFF_FLAGS: &[&str] = &[
     "--binary",
 ];
 
-fn describe(args: &[&str]) -> String {
-    args.join(" ")
-}
-
 fn run_git(repo: &Path, args: &[&str]) -> Result<GitOutput> {
     run_git_command(git_command(repo), args)
 }
@@ -152,7 +148,7 @@ fn run_git_command(mut cmd: Command, args: &[&str]) -> Result<GitOutput> {
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| Mu3Error::Git(format!("failed to spawn git {}: {e}", describe(args))))?;
+        .map_err(|e| Mu3Error::Git(format!("failed to spawn git {}: {e}", args.join(" "))))?;
     Ok(GitOutput {
         code: out.status.code(),
         stdout: out.stdout,
@@ -163,7 +159,7 @@ fn run_git_command(mut cmd: Command, args: &[&str]) -> Result<GitOutput> {
 fn git_failure(args: &[&str], out: &GitOutput) -> Mu3Error {
     Mu3Error::Git(format!(
         "git {} failed (exit {}): {}",
-        describe(args),
+        args.join(" "),
         out.code
             .map_or_else(|| "signal".to_string(), |c| c.to_string()),
         out.stderr
@@ -397,12 +393,8 @@ pub fn has_non_empty_diff(repo: &Path, base_sha: &str, head_sha: &str) -> Result
     let mut args: Vec<&str> = vec!["diff"];
     args.extend_from_slice(DIFF_FLAGS);
     args.extend_from_slice(&["--quiet", range.as_str()]);
-    run_git_bool_inverted(repo, &args)
-}
-
-/// `git diff --quiet`: exit 0 → no differences, exit 1 → differences.
-fn run_git_bool_inverted(repo: &Path, args: &[&str]) -> Result<bool> {
-    Ok(!run_git_bool(repo, args)?)
+    // `git diff --quiet`: exit 0 → no differences, exit 1 → differences.
+    Ok(!run_git_bool(repo, &args)?)
 }
 
 /// Verbatim (whitespace-sensitive) patch-id of the diff `from_sha..to_sha`; `None` if the diff is empty.

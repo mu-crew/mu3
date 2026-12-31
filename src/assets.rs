@@ -23,96 +23,43 @@ pub struct Asset {
     pub content: &'static str,
 }
 
+/// The asset `$rel`, embedded from `$root/$rel` in the repository.
+macro_rules! asset {
+    ($root:literal, $rel:literal) => {
+        Asset {
+            rel: $rel,
+            content: include_str!(concat!("../", $root, "/", $rel)),
+        }
+    };
+}
+
 /// `SKILL.md` + `recipes/*.md`, relative to a `.../skills/mu3/` dir.
 pub const SKILL_FILES: &[Asset] = &[
-    Asset {
-        rel: "SKILL.md",
-        content: include_str!("../skills/mu3/SKILL.md"),
-    },
-    Asset {
-        rel: "recipes/adversarial-review.md",
-        content: include_str!("../skills/mu3/recipes/adversarial-review.md"),
-    },
-    Asset {
-        rel: "recipes/brief.md",
-        content: include_str!("../skills/mu3/recipes/brief.md"),
-    },
-    Asset {
-        rel: "recipes/catch-up.md",
-        content: include_str!("../skills/mu3/recipes/catch-up.md"),
-    },
-    Asset {
-        rel: "recipes/cleanup.md",
-        content: include_str!("../skills/mu3/recipes/cleanup.md"),
-    },
-    Asset {
-        rel: "recipes/course-correct.md",
-        content: include_str!("../skills/mu3/recipes/course-correct.md"),
-    },
-    Asset {
-        rel: "recipes/findings.md",
-        content: include_str!("../skills/mu3/recipes/findings.md"),
-    },
-    Asset {
-        rel: "recipes/merge.md",
-        content: include_str!("../skills/mu3/recipes/merge.md"),
-    },
-    Asset {
-        rel: "recipes/models.md",
-        content: include_str!("../skills/mu3/recipes/models.md"),
-    },
-    Asset {
-        rel: "recipes/orchestrator-loop.md",
-        content: include_str!("../skills/mu3/recipes/orchestrator-loop.md"),
-    },
-    Asset {
-        rel: "recipes/recovery.md",
-        content: include_str!("../skills/mu3/recipes/recovery.md"),
-    },
-    Asset {
-        rel: "recipes/remote-workers.md",
-        content: include_str!("../skills/mu3/recipes/remote-workers.md"),
-    },
-    Asset {
-        rel: "recipes/split.md",
-        content: include_str!("../skills/mu3/recipes/split.md"),
-    },
-    Asset {
-        rel: "recipes/test-health.md",
-        content: include_str!("../skills/mu3/recipes/test-health.md"),
-    },
-    Asset {
-        rel: "recipes/visuals.md",
-        content: include_str!("../skills/mu3/recipes/visuals.md"),
-    },
+    asset!("skills/mu3", "SKILL.md"),
+    asset!("skills/mu3", "recipes/adversarial-review.md"),
+    asset!("skills/mu3", "recipes/brief.md"),
+    asset!("skills/mu3", "recipes/catch-up.md"),
+    asset!("skills/mu3", "recipes/cleanup.md"),
+    asset!("skills/mu3", "recipes/course-correct.md"),
+    asset!("skills/mu3", "recipes/findings.md"),
+    asset!("skills/mu3", "recipes/merge.md"),
+    asset!("skills/mu3", "recipes/models.md"),
+    asset!("skills/mu3", "recipes/orchestrator-loop.md"),
+    asset!("skills/mu3", "recipes/recovery.md"),
+    asset!("skills/mu3", "recipes/remote-workers.md"),
+    asset!("skills/mu3", "recipes/split.md"),
+    asset!("skills/mu3", "recipes/test-health.md"),
+    asset!("skills/mu3", "recipes/visuals.md"),
 ];
 
 /// `mu3-*.md` slash prompts, relative to a harness prompts dir.
 pub const PROMPT_FILES: &[Asset] = &[
-    Asset {
-        rel: "mu3-catch-up.md",
-        content: include_str!("../prompts/mu3-catch-up.md"),
-    },
-    Asset {
-        rel: "mu3-cleanup.md",
-        content: include_str!("../prompts/mu3-cleanup.md"),
-    },
-    Asset {
-        rel: "mu3-next.md",
-        content: include_str!("../prompts/mu3-next.md"),
-    },
-    Asset {
-        rel: "mu3-review.md",
-        content: include_str!("../prompts/mu3-review.md"),
-    },
-    Asset {
-        rel: "mu3-status.md",
-        content: include_str!("../prompts/mu3-status.md"),
-    },
-    Asset {
-        rel: "mu3-ultracode.md",
-        content: include_str!("../prompts/mu3-ultracode.md"),
-    },
+    asset!("prompts", "mu3-catch-up.md"),
+    asset!("prompts", "mu3-cleanup.md"),
+    asset!("prompts", "mu3-next.md"),
+    asset!("prompts", "mu3-review.md"),
+    asset!("prompts", "mu3-status.md"),
+    asset!("prompts", "mu3-ultracode.md"),
 ];
 
 /// Retired prompt names removed in the 14→6 trim; `mu3 init` prunes these and `mu3 doctor`
@@ -236,7 +183,13 @@ pub struct Planned {
     pub content: Cow<'static, str>,
 }
 
-fn expand_prompt_argument_placeholders(body: &str) -> String {
+/// Replace `$@` with `argument`, and `${@:-default}` with `argument`, `separator`, default, `suffix`.
+fn expand_prompt_argument_placeholders(
+    body: &str,
+    argument: &str,
+    separator: &str,
+    suffix: &str,
+) -> String {
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
     while let Some(pos) = rest.find("${@:-") {
@@ -244,9 +197,10 @@ fn expand_prompt_argument_placeholders(body: &str) -> String {
         let after = &rest[pos + 5..];
         if let Some(close) = after.find('}') {
             let default = &after[..close];
-            out.push_str(PROMPT_ARGUMENT);
-            out.push_str(", else ");
+            out.push_str(argument);
+            out.push_str(separator);
             out.push_str(default);
+            out.push_str(suffix);
             rest = &after[close + 1..];
         } else {
             out.push_str("${@:-");
@@ -254,7 +208,7 @@ fn expand_prompt_argument_placeholders(body: &str) -> String {
         }
     }
     out.push_str(rest);
-    out.replace("$@", PROMPT_ARGUMENT)
+    out.replace("$@", argument)
 }
 
 /// One shipped slash prompt as a user-invoked skill (`disable-model-invocation`), for Grok/Muse.
@@ -268,7 +222,7 @@ pub fn render_prompt_as_skill(name: &str, content: &'static str) -> Option<Cow<'
     if description.is_empty() {
         return None;
     }
-    let body = expand_prompt_argument_placeholders(body);
+    let body = expand_prompt_argument_placeholders(body, PROMPT_ARGUMENT, ", else ", "");
     let head = format!(
         "---\nname: {name}\ndescription: \"{description}\"\ndisable-model-invocation: true\n---\n"
     );
@@ -281,24 +235,12 @@ fn render_prompt(harness: &str, content: &'static str) -> Cow<'static, str> {
     if !matches!(harness, "claude" | "codex") {
         return Cow::Borrowed(content);
     }
-    let mut out = String::with_capacity(content.len() + 16);
-    let mut rest = content;
-    while let Some(pos) = rest.find("${@:-") {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + 5..];
-        if let Some(close) = after.find('}') {
-            let default = &after[..close];
-            out.push_str("$ARGUMENTS (default: ");
-            out.push_str(default);
-            out.push(')');
-            rest = &after[close + 1..];
-        } else {
-            out.push_str("${@:-");
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    Cow::Owned(out.replace("$@", "$ARGUMENTS"))
+    Cow::Owned(expand_prompt_argument_placeholders(
+        content,
+        "$ARGUMENTS",
+        " (default: ",
+        ")",
+    ))
 }
 
 /// Files of the shared Agent Skill dir.

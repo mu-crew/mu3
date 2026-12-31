@@ -323,20 +323,17 @@ pub struct EffectRecord {
 }
 
 pub fn now_utc() -> String {
-    chrono::Utc::now()
+    utc_in_secs(0)
+}
+
+/// The UTC time `secs` seconds from now (negative for the past), in the format of [`now_utc`].
+pub fn utc_in_secs(secs: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(secs))
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string()
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let out = hasher.finalize();
-    let mut s = String::with_capacity(out.len() * 2);
-    for b in out {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
+    format!("{:x}", Sha256::digest(bytes))
 }

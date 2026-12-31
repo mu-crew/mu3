@@ -37,10 +37,6 @@ use cli::ws::{ws_archive, ws_close, ws_init, ws_list, ws_reopen, ws_show, ws_sta
 use cli::wt::{wt_add, wt_prune, wt_rm};
 use cli::{envelope_of, finish, guard, ok, Ctx, Out};
 
-// ===========================================================================
-// main
-// ===========================================================================
-
 fn main() {
     let cli = match Cli::try_parse() {
         Ok(c) => c,
@@ -80,10 +76,7 @@ fn dispatch(cli: Cli) -> (Value, i32) {
         return (err_json(&e), e.exit_code());
     }
     let verb = cli.cmd.mutating_verb();
-    let request_id = match verb {
-        Some(_) => cli.request_id.clone(),
-        None => None,
-    };
+    let request_id = verb.and_then(|_| cli.request_id.clone());
     let ctx = Ctx {
         conn,
         db_path,

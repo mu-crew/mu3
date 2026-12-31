@@ -18,7 +18,7 @@ pub struct RunReserve<'a> {
     pub provider: Option<&'a str>,
     pub model: Option<&'a str>,
     pub subject_sha: Option<&'a str>,
-    /// Observed by the caller at reserve time (resolved `target_ref`); never from user flags.
+    /// The base of the run's workspace, if it has one; never from user flags.
     pub base_sha: Option<&'a str>,
 }
 
@@ -109,13 +109,9 @@ pub fn run_reserve(conn: &Connection, args: &RunReserve<'_>) -> Result<Run> {
             now_utc()
         ],
     )?;
-    let run = require_run(&tx, &id)?;
+    let run = run_get(&tx, &id)?;
     tx.commit()?;
     Ok(run)
-}
-
-pub fn run_get(conn: &Connection, run_id: &str) -> Result<Run> {
-    require_run(conn, run_id)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -215,7 +211,7 @@ fn load_run_ctx(
     run_id: &str,
     action: &str,
 ) -> Result<(Workstream, Option<Unit>, Run)> {
-    let run = require_run(conn, run_id)?;
+    let run = run_get(conn, run_id)?;
     let ws = ws_by_id(conn, run.workstream_id)?;
     require_ws_open(&ws)?;
     let unit = match run.unit_id {
@@ -324,7 +320,7 @@ pub fn run_bind(conn: &Connection, run_id: &str, bind: &RunBind<'_>) -> Result<R
             bind.model
         ],
     )?;
-    let run = require_run(&tx, run_id)?;
+    let run = run_get(&tx, run_id)?;
     tx.commit()?;
     Ok(run)
 }
@@ -445,14 +441,7 @@ pub fn run_settle(conn: &Connection, run_id: &str, s: &RunSettle<'_>) -> Result<
         if let Some(u) = &unit {
             // A non-wave work run becomes the unit's `current_run_id`; never silently displace
             // an arm that was explicitly kept as the winner.
-            let kept: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM runs WHERE unit_id = ?1 AND kind = 'work' AND disposition = 'kept' AND id <> ?2 LIMIT 1",
-                    params![u.id, run_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(k) = kept {
+            if let Some(k) = other_kept_run(&tx, u.id, run_id)? {
                 return Err(refuse(
                     "WINNER_EXISTS",
                     format!(
@@ -508,9 +497,20 @@ pub fn run_settle(conn: &Connection, run_id: &str, s: &RunSettle<'_>) -> Result<
             )?;
         }
     }
-    let run = require_run(&tx, run_id)?;
+    let run = run_get(&tx, run_id)?;
     tx.commit()?;
     Ok(run)
+}
+
+/// The kept `work` run of `unit_id`, unless that is `run_id` itself.
+fn other_kept_run(conn: &Connection, unit_id: i64, run_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM runs WHERE unit_id = ?1 AND kind = 'work' AND disposition = 'kept' AND id <> ?2 LIMIT 1",
+            params![unit_id, run_id],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 /// Most recent non-null `worktree_path` recorded on a local `work` run for `unit_id`
@@ -623,7 +623,7 @@ pub fn run_reobserve(
         &json!({ "op": "run_reobserve", "previous_head_sha": prev, "head_sha": head_sha }),
         None,
     )?;
-    let updated = require_run(&tx, run_id)?;
+    let updated = run_get(&tx, run_id)?;
     tx.commit()?;
     Ok((updated, prev))
 }
@@ -775,14 +775,7 @@ pub fn run_dispose(
             }
             match disposition {
                 Disposition::Kept => {
-                    let winner: Option<String> = tx
-                        .query_row(
-                            "SELECT id FROM runs WHERE unit_id = ?1 AND kind = 'work' AND disposition = 'kept' AND id <> ?2 LIMIT 1",
-                            params![u.id, run_id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if let Some(w) = winner {
+                    if let Some(w) = other_kept_run(&tx, u.id, run_id)? {
                         return Err(refuse(
                             "WINNER_EXISTS",
                             format!(
@@ -829,7 +822,7 @@ pub fn run_dispose(
             "redispose": redispose,
         }),
     )?;
-    let run = require_run(&tx, run_id)?;
+    let run = run_get(&tx, run_id)?;
     tx.commit()?;
     Ok(run)
 }

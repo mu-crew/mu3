@@ -49,7 +49,7 @@ pub fn event_add(conn: &Connection, ws_name: &str, e: &NewEvent<'_>) -> Result<E
         None => None,
     };
     if let Some(rid) = e.run_id {
-        let run = require_run(&tx, rid)?;
+        let run = run_get(&tx, rid)?;
         if run.workstream_id != ws.id {
             return Err(refuse(
                 "CROSS_WORKSTREAM",

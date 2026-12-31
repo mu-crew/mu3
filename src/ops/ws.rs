@@ -140,14 +140,15 @@ pub(super) fn ws_db_checks(conn: &Connection, ws: &Workstream) -> Result<DbCheck
         "SELECT id, status, unit_id FROM runs WHERE workstream_id = ?1
          AND status IN ('reserved','running','unknown') ORDER BY created_at, id",
     )?;
-    let inflight: Vec<(Value, bool)> = qall(&mut stmt, [ws.id], |r| {
-        let unit_id: Option<i64> = r.get(2)?;
-        Ok((
-            json!({ "run": r.get::<_, String>(0)?, "status": r.get::<_, String>(1)?, "unit_id": unit_id }),
-            unit_id.is_none(),
-        ))
+    let inflight = qall(&mut stmt, [ws.id], |r| {
+        Ok(json!({
+            "run": r.get::<_, String>(0)?,
+            "status": r.get::<_, String>(1)?,
+            "unit_id": r.get::<_, Option<i64>>(2)?,
+        }))
     })?;
-    let (standalone, attached): (Vec<_>, Vec<_>) = inflight.into_iter().partition(|(_, s)| *s);
+    let (standalone, attached): (Vec<Value>, Vec<Value>) =
+        inflight.into_iter().partition(|r| r["unit_id"].is_null());
     if !standalone.is_empty() {
         out.push(viol(
             "STANDALONE_RUNS_IN_FLIGHT",
@@ -155,7 +156,7 @@ pub(super) fn ws_db_checks(conn: &Connection, ws: &Workstream) -> Result<DbCheck
                 "{} standalone run(s) are reserved/running/unknown",
                 standalone.len()
             ),
-            json!({ "runs": standalone.into_iter().map(|(v, _)| v).collect::<Vec<_>>() }),
+            json!({ "runs": standalone }),
         ));
     }
     if !attached.is_empty() {
@@ -165,21 +166,11 @@ pub(super) fn ws_db_checks(conn: &Connection, ws: &Workstream) -> Result<DbCheck
                 "{} unit run(s) are reserved/running/unknown",
                 attached.len()
             ),
-            json!({ "runs": attached.into_iter().map(|(v, _)| v).collect::<Vec<_>>() }),
+            json!({ "runs": attached }),
         ));
     }
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, kind, wave FROM runs WHERE workstream_id = ?1 AND unit_id IS NULL
-         AND status = 'done' AND disposition IS NULL
-         AND (kind = 'explore' OR (kind = 'work' AND wave IS NOT NULL)) ORDER BY created_at, id",
-    )?;
-    let undisposed: Vec<Value> = qall(&mut stmt, [ws.id], |r| {
-        Ok(json!({
-            "run": r.get::<_, String>(0)?,
-            "kind": r.get::<_, String>(1)?,
-            "wave": r.get::<_, Option<String>>(2)?,
-        }))
-    })?;
+    let undisposed =
+        super::units::undisposed_arms(conn, "workstream_id = ?1 AND unit_id IS NULL", ws.id)?;
     if !undisposed.is_empty() {
         out.push(viol(
             "UNDISPOSED_ARMS",

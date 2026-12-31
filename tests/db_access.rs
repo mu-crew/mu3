@@ -552,14 +552,17 @@ fn pick(src: &Value, keys: &[&str]) -> Map<String, Value> {
 }
 
 #[test]
-fn status_overview_is_the_default_status_output() {
+fn status_counts_agree_with_the_default_units() {
     let (_dir, path) = temp_db();
-    let c = open_db(&path).unwrap();
-    populate(&c);
-    let next_items = next_queue(&c, Some("w")).unwrap().len();
-    let (overview, counts) = status_overview(&c, "w", next_items).unwrap();
-    assert_eq!(overview, mu3(&path, &["status", "--ws", "w"])["data"]);
-    assert_eq!(counts, overview["counts"]);
+    populate(&open_db(&path).unwrap());
+    let status = &mu3(&path, &["status", "--ws", "w"])["data"];
+    let units = status["units"].as_array().unwrap();
+    let mut by_status = std::collections::BTreeMap::new();
+    for u in units {
+        *by_status.entry(u["status"].as_str().unwrap()).or_insert(0) += 1;
+    }
+    assert_eq!(status["counts"]["units_total"], units.len());
+    assert_eq!(status["counts"]["units_by_status"], json!(by_status));
 }
 
 #[test]
