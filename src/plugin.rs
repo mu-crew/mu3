@@ -975,12 +975,6 @@ pub fn get_effect(conn: &Connection, effect_id: &str) -> Result<EffectRecord> {
     })
 }
 
-/// Mark an effect `unknown` (e.g. when the plugin returned a malformed response that left
-/// the remote outcome uncertain) so `plugin reconcile` / `effect resolve` can repair it.
-pub fn mark_effect_unknown(conn: &Connection, effect_id: &str, result: &Value) -> Result<()> {
-    set_effect_status(conn, effect_id, EffectStatus::Unknown, result)
-}
-
 fn set_effect_status(
     conn: &Connection,
     effect_id: &str,
@@ -1215,7 +1209,7 @@ impl PendingRpc {
             return Err(Mu3Error::GuardRefused {
                 code: "EFFECT_ALREADY_RESOLVED",
                 message: format!("effect '{effect_id}' was resolved while the plugin was running"),
-                details: json!({ "effect_id": effect_id, "status": effect.status }),
+                details: json!({ "effect_id": effect_id, "status": effect.status, "result": result }),
                 next: vec![],
             });
         }
@@ -1246,6 +1240,14 @@ fn mutation_ack(method: &str) -> Option<&'static str> {
 fn invalid_mutation_result(method: &str, result: &Value) -> Option<String> {
     if method == "host.acquire" && acquire_ref(result).is_none() {
         return Some("a non-empty host_ref".into());
+    }
+    if method == "workspace.prepare"
+        && result
+            .get("path")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return Some("a non-empty path".into());
     }
     mutation_ack(method)
         .filter(|field| result.get(field) != Some(&Value::Bool(true)))
@@ -1304,9 +1306,26 @@ fn update_acquired_host(
     Ok((n != 0).then(|| format!("host '{name}' -> {state}{reason}")))
 }
 
-/// Settling a release consumes its reservation on the host. The host state and
-/// effect status must become visible together so a run cannot reserve between them.
-/// Only an unresolved effect can reach this function.
+/// Remove a pending workspace only when its prepare effect is known not to have applied.
+pub fn repair_unapplied_workspace_prepare(
+    conn: &Connection,
+    effect_id: &str,
+) -> Result<Option<String>> {
+    let workspace_id: Option<String> = conn
+        .query_row(
+            "UPDATE workspaces SET state = 'removed', updated_at = ?2
+             WHERE state = 'pending' AND id = (
+                 SELECT subject_id FROM effects WHERE effect_id = ?1 AND method = 'workspace.prepare'
+                 AND subject_kind = 'workspace' AND status = 'not_applied'
+             ) RETURNING id",
+            params![effect_id, now_utc()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(workspace_id.map(|id| format!("workspace '{id}' -> removed (prepare did not happen)")))
+}
+
+/// Settle an unresolved effect and update its host or failed workspace reservation atomically.
 fn settle_effect(
     tx: &Transaction<'_>,
     effect: &EffectRecord,
@@ -1336,19 +1355,19 @@ fn settle_effect(
         }
     }
     set_effect_status(tx, &effect.effect_id, status, result)?;
+    if status == EffectStatus::NotApplied && effect.method == "workspace.prepare" {
+        repaired = repair_unapplied_workspace_prepare(tx, &effect.effect_id)?;
+    }
     Ok(repaired)
 }
 
+#[derive(Debug)]
 pub struct EffectSettlement {
     pub effect: EffectRecord,
     pub repaired: Option<String>,
 }
 
 /// Ask the plugin what happened to an effect and record its answer.
-pub fn reconcile_effect(conn: &Connection, effect_id: &str) -> Result<EffectRecord> {
-    Ok(reconcile_effect_with_repair(conn, effect_id)?.effect)
-}
-
 pub fn reconcile_effect_with_repair(
     conn: &Connection,
     effect_id: &str,
@@ -1408,16 +1427,13 @@ pub fn reconcile_effect_with_repair(
         None => json!({}),
     };
     if status == EffectStatus::Applied {
-        let valid = if effect.method == "host.acquire" {
-            acquire_ref(&result).is_some()
-        } else {
-            // The result is optional in reconcile, but an explicit negative
-            // acknowledgement contradicts an "applied" state.
-            mutation_ack(&effect.method)
-                .and_then(|field| result.get(field))
-                .is_none_or(|ack| ack == &Value::Bool(true))
-        };
-        if !valid {
+        let missing_host_ref = effect.method == "host.acquire" && acquire_ref(&result).is_none();
+        // The result is optional in reconcile, but an explicit negative acknowledgement
+        // contradicts an "applied" state.
+        let invalid_ack = mutation_ack(&effect.method)
+            .and_then(|field| result.get(field))
+            .is_some_and(|ack| ack != &Value::Bool(true));
+        if missing_host_ref || invalid_ack {
             return Err(Mu3Error::Plugin {
                 code: "PLUGIN_BAD_RESPONSE",
                 message: format!(
@@ -1425,7 +1441,11 @@ pub fn reconcile_effect_with_repair(
                     effect.method
                 ),
                 details: json!({ "effect_id": effect_id, "result": result }),
-                next: vec![],
+                next: if missing_host_ref {
+                    vec![resolve_host_ref_hint(effect_id, "<why>")]
+                } else {
+                    vec![]
+                },
             });
         }
     }
@@ -1435,16 +1455,24 @@ pub fn reconcile_effect_with_repair(
     Ok(EffectSettlement { effect, repaired })
 }
 
-/// Manual escape hatch for a permanently-unknown effect.
-pub fn resolve_effect_manual(
-    conn: &Connection,
-    effect_id: &str,
-    applied: bool,
-    reason: &str,
-) -> Result<EffectRecord> {
-    Ok(resolve_effect_manual_with_repair(conn, effect_id, applied, reason, None)?.effect)
+fn resolve_host_ref_hint(effect_id: &str, reason: &str) -> crate::envelope::NextHint {
+    crate::envelope::NextHint::new(
+        [
+            "mu3",
+            "effect",
+            "resolve",
+            effect_id,
+            "--applied",
+            "--host-ref",
+            "<ref>",
+            "--reason",
+            reason,
+        ],
+        "Record the actual host reference",
+    )
 }
 
+/// Manual escape hatch for a permanently-unknown effect.
 pub fn resolve_effect_manual_with_repair(
     conn: &Connection,
     effect_id: &str,
@@ -1497,20 +1525,7 @@ pub fn resolve_effect_manual_with_repair(
                 code: "HOST_REF_REQUIRED",
                 message: "resolving an applied host.acquire requires its actual --host-ref".into(),
                 details: json!({ "effect_id": effect_id }),
-                next: vec![crate::envelope::NextHint::new(
-                    [
-                        "mu3",
-                        "effect",
-                        "resolve",
-                        effect_id,
-                        "--applied",
-                        "--host-ref",
-                        "<ref>",
-                        "--reason",
-                        reason,
-                    ],
-                    "Record the actual host reference",
-                )],
+                next: vec![resolve_host_ref_hint(effect_id, reason)],
             })?;
         result["host_ref"] = json!(reference);
         if let Some(meta) = effect.result.get("meta") {

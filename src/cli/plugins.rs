@@ -76,6 +76,12 @@ pub(crate) fn repair_subject(conn: &Connection, eff: &EffectRecord) -> Result<Op
     if eff.subject_kind.as_deref() == Some("host") {
         return plugin::repair_settled_acquire(conn, eff);
     }
+    if eff.subject_kind.as_deref() == Some("workspace")
+        && eff.method == "workspace.prepare"
+        && !applied
+    {
+        return plugin::repair_unapplied_workspace_prepare(conn, &eff.effect_id);
+    }
     let waiting = match eff.subject_kind.as_deref() {
         Some("workspace") => match ops::workspace_get(conn, sid) {
             Ok(w) => match eff.method.as_str() {
@@ -112,12 +118,6 @@ pub(crate) fn repair_subject(conn: &Connection, eff: &EffectRecord) -> Result<Op
                 },
             )?;
             Ok(Some(format!("workspace '{sid}' -> active")))
-        }
-        ("workspace.prepare", false) => {
-            ops::workspace_mark_state(conn, sid, WorkspaceState::Removed, &Default::default())?;
-            Ok(Some(format!(
-                "workspace '{sid}' -> removed (prepare did not happen)"
-            )))
         }
         ("workspace.remove", true) => {
             ops::workspace_mark_state(conn, sid, WorkspaceState::Removed, &Default::default())?;
@@ -365,10 +365,11 @@ pub(crate) fn workspace_prepare(ctx: &Ctx, a: &WorkspacePrepareArgs) -> Result<O
         )));
     }
     require_plugin(conn, &a.plugin)?;
-    let ws = ops::ws_get(conn, &a.ws)?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let ws = ops::ws_get(&tx, &a.ws)?;
     let host = match &a.host {
         Some(h) => {
-            let rec = ops::host_get(conn, h)?;
+            let rec = ops::host_get(&tx, h)?;
             if rec.plugin_name != a.plugin {
                 return Err(Mu3Error::InvalidInput(format!(
                     "host '{h}' belongs to plugin '{}', not '{}'",
@@ -379,8 +380,8 @@ pub(crate) fn workspace_prepare(ctx: &Ctx, a: &WorkspacePrepareArgs) -> Result<O
         }
         None => None,
     };
-    let pending = ops::workspace_upsert_pending(
-        conn,
+    let workspace = ops::workspace_upsert_pending(
+        &tx,
         &a.ws,
         &ops::WorkspaceInput {
             id: None,
@@ -402,37 +403,20 @@ pub(crate) fn workspace_prepare(ctx: &Ctx, a: &WorkspacePrepareArgs) -> Result<O
     if let Some(lr) = &ws.repo {
         p["local_repo"] = json!(lr);
     }
-    let (effect_id, res) = match ctx.mutating(
+    let pending = plugin::begin_mutating_rpc(
+        &tx,
         &a.plugin,
         "workspace.prepare",
         Some(ws.id),
-        "workspace",
-        &pending.id,
+        Some("workspace"),
+        Some(&workspace.id),
         p,
-    ) {
-        Ok(x) => x,
-        Err(e) => {
-            if !matches!(e, Mu3Error::EffectOutcomeUnknown { .. }) {
-                let _ = ops::workspace_mark_state(
-                    conn,
-                    &pending.id,
-                    WorkspaceState::Removed,
-                    &Default::default(),
-                );
-            }
-            return Err(e);
-        }
-    };
+        None,
+    )?;
+    ctx.attach(pending.effect_id())?;
+    tx.commit()?;
+    let (effect_id, res) = pending.run(conn)?;
     let s = |k: &str| res.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
-    let Some(path) = s("path") else {
-        let _ = plugin::mark_effect_unknown(conn, &effect_id, &res);
-        return Err(Mu3Error::Plugin {
-            code: "PLUGIN_BAD_RESPONSE",
-            message: "workspace.prepare did not return path".into(),
-            details: json!({ "plugin": a.plugin, "result": res, "effect_id": effect_id }),
-            next: vec![hint!("Reconcile the effect"; "plugin", "reconcile", &effect_id)],
-        });
-    };
     let mut warnings = vec![];
     if let Some(b) = s("base_sha") {
         if b != a.base_sha {
@@ -444,10 +428,10 @@ pub(crate) fn workspace_prepare(ctx: &Ctx, a: &WorkspacePrepareArgs) -> Result<O
     }
     let w = ops::workspace_mark_state(
         conn,
-        &pending.id,
+        &workspace.id,
         WorkspaceState::Active,
         &ops::WorkspaceUpdate {
-            path: Some(path),
+            path: s("path"),
             branch: s("branch").or(a.branch.as_deref()),
             base_sha: s("base_sha"),
             head_sha: None,

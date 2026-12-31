@@ -1783,8 +1783,9 @@ fn host_acquire_refused_while_unknown_and_workspace_remove_refused_while_pending
     // then transitions to removed with effect_id: null and logs a mutation event.
     let conn = rusqlite::Connection::open(&e.db).unwrap();
     let stuck_wid = "00000000-0000-0000-0000-000000000099";
+    let tx = conn.unchecked_transaction().unwrap();
     mu3::ops::workspace_upsert_pending(
-        &conn,
+        &tx,
         "w",
         &mu3::ops::WorkspaceInput {
             id: Some(stuck_wid),
@@ -1796,7 +1797,7 @@ fn host_acquire_refused_while_unknown_and_workspace_remove_refused_while_pending
         },
     )
     .unwrap();
-    drop(conn);
+    tx.commit().unwrap();
 
     refused(
         &e,
@@ -3301,7 +3302,8 @@ fn release_does_not_repair_reacquired_host_with_same_ref() {
 #[test]
 fn manual_applied_acquire_can_supply_actual_host_ref() {
     let e = env();
-    let plug = write_plugin(&e, "fake", FLAKY_ARMS);
+    let arms = FLAKY_ARMS.replace(r#""host_ref":"h-reconciled","#, "");
+    let plug = write_plugin(&e, "fake", &arms);
     ok(&e, &["plugin", "add", "fake", "--", s(&plug)]);
     let r = refused(
         &e,
@@ -3311,6 +3313,26 @@ fn manual_applied_acquire_can_supply_actual_host_ref() {
     );
     let effect = str_of(&r.json["error"]["details"]["effect_id"]);
 
+    let failed = refused(
+        &e,
+        &["plugin", "reconcile", &effect],
+        1,
+        "PLUGIN_BAD_RESPONSE",
+    );
+    assert_eq!(
+        failed.json["next"][0]["argv"],
+        serde_json::json!([
+            "mu3",
+            "effect",
+            "resolve",
+            effect,
+            "--applied",
+            "--host-ref",
+            "<ref>",
+            "--reason",
+            "<why>"
+        ])
+    );
     refused(
         &e,
         &[
@@ -3344,36 +3366,42 @@ fn manual_applied_acquire_can_supply_actual_host_ref() {
 }
 
 #[test]
-fn host_add_recovers_a_legacy_manual_acquire_without_a_reference() {
-    let e = env();
-    let plug = write_plugin(&e, "fake", FLAKY_ARMS);
-    ok(&e, &["plugin", "add", "fake", "--", s(&plug)]);
-    let r = refused(
-        &e,
-        &["host", "acquire", "h", "--plugin", "fake"],
-        1,
-        "EFFECT_OUTCOME_UNKNOWN",
-    );
-    let effect = str_of(&r.json["error"]["details"]["effect_id"]);
-    let db = rusqlite::Connection::open(&e.db).unwrap();
-    db.execute(
-        "UPDATE effects SET status = 'applied', result_json = ?2 WHERE effect_id = ?1",
-        [
-            &effect,
-            &serde_json::json!({"manual": true, "reason": "legacy confirmation"}).to_string(),
-        ],
-    )
-    .unwrap();
+fn host_add_recovers_legacy_applied_acquires_without_a_reference() {
+    for (state, result) in [
+        (
+            "unknown",
+            serde_json::json!({"manual": true, "reason": "legacy confirmation"}),
+        ),
+        ("unknown", serde_json::json!({"meta": {"region": "x"}})),
+        ("pending", serde_json::json!({})),
+        ("ready", serde_json::json!({"host_ref": ""})),
+    ] {
+        let e = env();
+        let plug = write_plugin(&e, "fake", FLAKY_ARMS);
+        ok(&e, &["plugin", "add", "fake", "--", s(&plug)]);
+        let r = refused(
+            &e,
+            &["host", "acquire", "h", "--plugin", "fake"],
+            1,
+            "EFFECT_OUTCOME_UNKNOWN",
+        );
+        let effect = str_of(&r.json["error"]["details"]["effect_id"]);
+        let db = rusqlite::Connection::open(&e.db).unwrap();
+        db.execute(
+            "UPDATE effects SET status = 'applied', result_json = ?2 WHERE effect_id = ?1",
+            [&effect, &result.to_string()],
+        )
+        .unwrap();
+        db.execute("UPDATE hosts SET state = ?1 WHERE name = 'h'", [state])
+            .unwrap();
 
-    add_test_host(&e, "h");
-    let hosts = ok(&e, &["host", "list"]);
-    assert_eq!(hosts.data()["hosts"][0]["state"], "ready");
-    assert_eq!(hosts.data()["hosts"][0]["host_ref"], "profile");
-    let effect = ok(&e, &["plugin", "reconcile", &effect]);
-    assert_eq!(
-        effect.data()["effect"]["result"]["reason"],
-        "legacy confirmation"
-    );
+        add_test_host(&e, "h");
+        let hosts = ok(&e, &["host", "list"]);
+        assert_eq!(hosts.data()["hosts"][0]["state"], "ready");
+        assert_eq!(hosts.data()["hosts"][0]["host_ref"], "profile");
+        let reconciled = ok(&e, &["plugin", "reconcile", &effect]);
+        assert_eq!(reconciled.data()["effect"]["result"], result);
+    }
 }
 
 #[test]
@@ -3441,6 +3469,93 @@ fn release_blocks_new_reservation_during_rpc() {
     let reserve: Value = serde_json::from_slice(&fs::read(reply).unwrap()).unwrap();
     assert_eq!(reserve["error"]["code"], "HOST_NOT_READY", "{reserve}");
     assert_eq!(ok(&e, &["run", "list", "--ws", "w"]).data()["count"], 0);
+}
+
+#[test]
+fn unknown_host_release_refusals_point_to_reconciliation() {
+    let e = env();
+    let arms = r#"  *'"method":"host.release"'*) exit 3 ;;"#;
+    let plug = write_plugin(&e, "fake", &format!("{arms}\n{GOOD_ARMS}"));
+    ok(&e, &["plugin", "add", "fake", "--", s(&plug)]);
+    ok(&e, &["ws", "init", "w"]);
+    add_test_host(&e, "h");
+
+    let failed = refused(&e, &["host", "release", "h"], 1, "EFFECT_OUTCOME_UNKNOWN");
+    let effect = str_of(&failed.json["error"]["details"]["effect_id"]);
+    let base = "a".repeat(40);
+    for args in [
+        &["run", "reserve", "--ws", "w", "--host", "h"][..],
+        &[
+            "workspace",
+            "prepare",
+            "--ws",
+            "w",
+            "--base-sha",
+            &base,
+            "--plugin",
+            "fake",
+            "--repo",
+            "remote/repo",
+            "--host",
+            "h",
+        ][..],
+    ] {
+        let failed = refused(&e, args, 2, "HOST_NOT_READY");
+        assert_eq!(failed.json["error"]["details"]["effect_id"], effect);
+        assert_eq!(
+            failed.json["next"][0]["argv"],
+            serde_json::json!(["mu3", "plugin", "reconcile", effect])
+        );
+    }
+}
+
+#[test]
+fn workspace_prepare_never_applies_effect_with_empty_path() {
+    let e = env();
+    let plug = write_plugin(
+        &e,
+        "fake",
+        r#"  *'"method":"workspace.prepare"'*)
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"path":""}}\n' "$id" ;;"#,
+    );
+    ok(&e, &["plugin", "add", "fake", "--", s(&plug)]);
+    ok(&e, &["ws", "init", "w"]);
+    let db = rusqlite::Connection::open(&e.db).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_empty_prepare BEFORE UPDATE OF status ON effects
+         WHEN NEW.method = 'workspace.prepare' AND NEW.status = 'applied'
+              AND json_extract(NEW.result_json, '$.path') = ''
+         BEGIN SELECT RAISE(ABORT, 'empty path effect marked applied'); END;",
+    )
+    .unwrap();
+
+    let result = refused(
+        &e,
+        &[
+            "workspace",
+            "prepare",
+            "--ws",
+            "w",
+            "--base-sha",
+            &"a".repeat(40),
+            "--plugin",
+            "fake",
+            "--repo",
+            "remote/repo",
+        ],
+        1,
+        "PLUGIN_BAD_RESPONSE",
+    );
+    let effect = str_of(&result.json["error"]["details"]["effect_id"]);
+    let sql = format!("SELECT status FROM effects WHERE effect_id = '{effect}'");
+    assert_eq!(
+        ok(&e, &["sql", &sql]).data()["rows"][0]["status"],
+        "unknown"
+    );
+    assert_eq!(
+        ok(&e, &["workspace", "list", "--ws", "w"]).data()["workspaces"][0]["state"],
+        "pending"
+    );
 }
 
 #[test]
@@ -3571,6 +3686,51 @@ fn run_reobserve_uses_local_repo_for_plugin_workspace() {
 }
 
 #[test]
+fn run_reobserve_records_plugin_head_without_local_diff() {
+    for with_repo in [false, true] {
+        let e = env();
+        let observed = e.root.join("observed-head");
+        let first = "a".repeat(40);
+        let second = "b".repeat(40);
+        fs::write(&observed, &first).unwrap();
+        let status = r#"  *'"method":"workspace.status"'*)
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"head_sha":"%s","dirty":false,"untracked_count":0}}\n' "$id" "$(cat "$1")" ;;"#;
+        let plug = write_plugin(&e, "fake", &format!("{status}\n{GOOD_ARMS}"));
+        ok(&e, &["plugin", "add", "fake", "--", s(&plug), s(&observed)]);
+        if with_repo {
+            let repo = init_repo(&e);
+            ok(&e, &["ws", "init", "w", "--repo", s(&repo)]);
+        } else {
+            ok(&e, &["ws", "init", "w"]);
+        }
+        let workspace = prepare_test_workspace(&e, &"c".repeat(40), None);
+        let reserved = ok(
+            &e,
+            &["run", "reserve", "--ws", "w", "--workspace-id", &workspace],
+        );
+        let run = str_of(&reserved.data()["run"]["id"]);
+        let settled = ok(&e, &["run", "settle", &run, "--status", "done"]);
+        assert!(settled.data()["has_non_empty_diff"].is_null());
+        fs::write(&observed, &second).unwrap();
+
+        let reobserved = ok(&e, &["run", "reobserve", &run]);
+        assert_eq!(reobserved.data()["previous_head_sha"], first);
+        assert_eq!(reobserved.data()["run"]["head_sha"], second);
+        assert_eq!(reobserved.data()["changed"], true);
+        assert_eq!(
+            reobserved.data().get("has_non_empty_diff"),
+            Some(&Value::Null)
+        );
+        let cause = if with_repo {
+            "has no host"
+        } else {
+            "has no --repo"
+        };
+        assert!(str_of(&reobserved.data()["diff_error"]).contains(cause));
+    }
+}
+
+#[test]
 fn guide_renders_effect_resolve_as_required_choice() {
     let e = env();
     let r = ok(&e, &["guide"]);
@@ -3583,6 +3743,92 @@ fn guide_renders_effect_resolve_as_required_choice() {
         .as_str()
         .unwrap();
     assert!(usage.contains("<--applied|--not-applied>"), "{usage}");
+}
+
+#[test]
+fn late_workspace_prepare_reply_preserves_reconciled_workspace() {
+    let e = env();
+    let entered = e.root.join("entered");
+    let resume = e.root.join("resume");
+    let arms = r#"  *'"method":"workspace.prepare"'*)
+    printf '%s' "$eid" > "$1.tmp"
+    mv "$1.tmp" "$1"
+    i=0
+    while [ ! -f "$2" ] && [ "$i" -lt 500 ]; do
+      sleep 0.02
+      i=$((i + 1))
+    done
+    [ -f "$2" ] || exit 3
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"path":"/remote/late"}}\n' "$id" ;;
+  *'"method":"effect.reconcile"'*)
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"state":"applied","result":{"path":"/remote/reconciled"}}}\n' "$id" ;;"#;
+    let plug = write_plugin(&e, "fake", arms);
+    ok(
+        &e,
+        &[
+            "plugin",
+            "add",
+            "fake",
+            "--",
+            s(&plug),
+            s(&entered),
+            s(&resume),
+        ],
+    );
+    ok(&e, &["ws", "init", "w"]);
+
+    let result = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            refused(
+                &e,
+                &[
+                    "workspace",
+                    "prepare",
+                    "--ws",
+                    "w",
+                    "--base-sha",
+                    &"a".repeat(40),
+                    "--plugin",
+                    "fake",
+                    "--repo",
+                    "remote/repo",
+                ],
+                2,
+                "EFFECT_ALREADY_RESOLVED",
+            )
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let effect = loop {
+            if let Ok(id) = fs::read_to_string(&entered) {
+                break id;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "plugin never entered prepare"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        // Simulate the deadline expiring while the original plugin can still reply.
+        let db = rusqlite::Connection::open(&e.db).unwrap();
+        db.execute(
+            "UPDATE effects SET deadline_at = '2020-01-01T00:00:00.000Z' WHERE effect_id = ?1",
+            [&effect],
+        )
+        .unwrap();
+        let reconciled = run_bin(&e, &["plugin", "reconcile", &effect]);
+        fs::write(&resume, []).unwrap();
+        assert_eq!(reconciled.code, 0, "{}", reconciled.raw);
+        worker.join().unwrap()
+    });
+
+    let listed = ok(&e, &["workspace", "list", "--ws", "w"]);
+    let workspace = &listed.data()["workspaces"][0];
+    assert_eq!(workspace["state"], "active");
+    assert_eq!(workspace["path"], "/remote/reconciled");
+    assert_eq!(
+        result.json["error"]["details"]["result"]["path"],
+        "/remote/late"
+    );
 }
 
 #[test]

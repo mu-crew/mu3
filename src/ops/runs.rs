@@ -60,20 +60,15 @@ pub fn run_reserve(conn: &Connection, args: &RunReserve<'_>) -> Result<Run> {
     .flatten()
     {
         let host = host_get_by_id(&tx, id)?;
-        let releasing = host_release_in_progress(&tx, &host.name)?;
-        if host.state != HostState::Ready || releasing {
-            let status = if releasing {
-                "being released"
-            } else {
-                host.state.as_str()
-            };
+        require_host_not_releasing(&tx, &host)?;
+        if host.state != HostState::Ready {
             return Err(refuse(
                 "HOST_NOT_READY",
                 format!(
-                    "host '{}' is {status}; it must be ready to take new runs",
-                    host.name
+                    "host '{}' is {}; it must be ready to take new runs",
+                    host.name, host.state
                 ),
-                json!({ "host": host.name, "state": host.state, "release_in_progress": releasing }),
+                json!({ "host": host.name, "state": host.state, "release_in_progress": false }),
             ));
         }
     }

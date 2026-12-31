@@ -29,25 +29,8 @@ pub fn host_list(conn: &Connection) -> Result<Vec<HostRecord>> {
     qall(&mut stmt, [], host_row)
 }
 
-/// Reserves (write-ahead) a `pending` host row before `host.acquire`. Only a `released` host
-/// of the same name is recycled; any other state (`pending|unknown|ready|draining|degraded`)
-/// is refused, as is a name with an unresolved (`pending|unknown`) host effect: recycling
-/// then could orphan or double-acquire a machine.
-pub fn host_upsert_pending(
-    conn: &Connection,
-    name: &str,
-    plugin_name: &str,
-    host_ref: Option<&str>,
-    repo: Option<&str>,
-    meta: &Value,
-) -> Result<HostRecord> {
-    let tx = begin(conn)?;
-    let host = host_upsert_pending_in(&tx, name, plugin_name, host_ref, repo, meta)?;
-    tx.commit()?;
-    Ok(host)
-}
-
-/// Reserve a host in the same transaction as its write-ahead acquire effect.
+/// Reserve a pending host in the same transaction as its acquire effect.
+/// A host name can be reused after release once its effects have settled.
 pub fn host_upsert_pending_in(
     tx: &Transaction<'_>,
     name: &str,
@@ -67,7 +50,7 @@ pub fn host_upsert_pending_in(
     )
 }
 
-/// Register a known host, including a reference missing from an older manual acquire resolution.
+/// Register a known host, including a reference missing from an older acquire resolution.
 pub fn host_register(
     conn: &Connection,
     name: &str,
@@ -115,21 +98,20 @@ fn host_upsert(
         .optional()?;
     if let Some((id, prior, plugin, reference)) = &existing {
         if state == HostState::Ready
-            && prior == "unknown"
+            && matches!(prior.as_str(), "pending" | "unknown" | "ready")
             && plugin == plugin_name
             && reference.is_empty()
         {
-            let manual_applied: bool = tx.query_row(
+            let applied_acquire: bool = tx.query_row(
                 "SELECT COALESCE((
                     SELECT method = 'host.acquire' AND status = 'applied'
-                         AND json_extract(result_json, '$.manual') = 1
                     FROM effects WHERE subject_kind = 'host' AND subject_id = ?1
                     ORDER BY rowid DESC LIMIT 1
                 ), 0)",
                 [name],
                 |r| r.get(0),
             )?;
-            if manual_applied {
+            if applied_acquire {
                 tx.execute(
                     "UPDATE hosts SET host_ref = ?2, repo = COALESCE(?3, repo), state = 'ready', updated_at = ?4 WHERE id = ?1",
                     params![id, host_ref, repo, now],
@@ -181,16 +163,6 @@ fn host_upsert(
     host_get_by_id(tx, id)
 }
 
-pub fn host_mark_state(
-    conn: &Connection,
-    name: &str,
-    state: HostState,
-    host_ref: Option<&str>,
-    meta: Option<&Value>,
-) -> Result<HostRecord> {
-    host_update(conn, name, host_ref, meta, |_| Ok(Some(state)))
-}
-
 /// Compare and update a host under the same writer lock.
 pub fn host_update(
     conn: &Connection,
@@ -215,14 +187,38 @@ pub fn host_update(
     Ok(rec)
 }
 
-pub(super) fn host_release_in_progress(conn: &Connection, name: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM effects
-         WHERE subject_kind = 'host' AND subject_id = ?1 AND method = 'host.release'
-         AND status IN ('pending','unknown'))",
-        [name],
-        |r| r.get(0),
-    )?)
+pub(super) fn require_host_not_releasing(tx: &Transaction<'_>, host: &HostRecord) -> Result<()> {
+    let release: Option<(String, String)> = tx
+        .query_row(
+            "SELECT effect_id, status FROM effects
+             WHERE subject_kind = 'host' AND subject_id = ?1 AND method = 'host.release'
+             AND status IN ('pending','unknown') ORDER BY rowid DESC LIMIT 1",
+            [&host.name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((effect_id, status)) = release else {
+        return Ok(());
+    };
+    let next = if status == "unknown" {
+        vec![NextHint::new(
+            ["mu3", "plugin", "reconcile", &effect_id],
+            "Reconcile the unknown host release",
+        )]
+    } else {
+        vec![]
+    };
+    Err(Mu3Error::GuardRefused {
+        code: "HOST_NOT_READY",
+        message: format!(
+            "host '{}' has an unresolved release effect {effect_id}",
+            host.name
+        ),
+        details: json!({
+            "host": host.name, "state": host.state, "release_in_progress": true, "effect_id": effect_id,
+        }),
+        next,
+    })
 }
 
 pub fn workspace_get(conn: &Connection, id: &str) -> Result<WorkspaceRecord> {
@@ -257,21 +253,21 @@ pub struct WorkspaceInput<'a> {
     pub base_sha: Option<&'a str>,
 }
 
-/// Reserves (write-ahead) a `pending` workspace row before `workspace.prepare`.
+/// Reserve a pending workspace in the same transaction as its prepare effect.
 pub fn workspace_upsert_pending(
-    conn: &Connection,
+    tx: &Transaction<'_>,
     ws_name: &str,
     input: &WorkspaceInput<'_>,
 ) -> Result<WorkspaceRecord> {
-    let tx = begin(conn)?;
-    let ws = ws_get(&tx, ws_name)?;
+    let ws = ws_get(tx, ws_name)?;
     require_ws_open(&ws)?;
     if let Some(id) = input.host_id {
-        let host = host_get_by_id(&tx, id)?;
-        if host.state == HostState::Released || host_release_in_progress(&tx, &host.name)? {
+        let host = host_get_by_id(tx, id)?;
+        require_host_not_releasing(tx, &host)?;
+        if host.state == HostState::Released {
             return Err(refuse(
                 "HOST_NOT_READY",
-                format!("host '{}' is released or being released", host.name),
+                format!("host '{}' is released", host.name),
                 json!({ "host": host.name, "state": host.state }),
             ));
         }
@@ -310,9 +306,7 @@ pub fn workspace_upsert_pending(
             )?;
         }
     }
-    let rec = workspace_get(&tx, &id)?;
-    tx.commit()?;
-    Ok(rec)
+    workspace_get(tx, &id)
 }
 
 #[derive(Debug, Clone, Default)]

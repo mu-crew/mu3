@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use mu3::db::open_db;
 use mu3::error::Mu3Error;
 use mu3::plugin::{
-    call_mutating_rpc, find_plugin, invoke_rpc, link_check, reconcile_effect, register_plugin,
-    remove_plugin, resolve_effect_manual, sweep_stale_effects, verify_plugin_executable,
-    workspace_status,
+    call_mutating_rpc, find_plugin, invoke_rpc, link_check, reconcile_effect_with_repair,
+    register_plugin, remove_plugin, resolve_effect_manual_with_repair, sweep_stale_effects,
+    verify_plugin_executable, workspace_status,
 };
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -343,7 +343,9 @@ fn crashing_plugin_yields_unknown_then_reconcile_applies() {
     assert_eq!(status, "unknown");
     assert!(res["stderr"].as_str().unwrap().contains("boom"), "{res}");
 
-    let rec = reconcile_effect(&e.conn, effect_id).unwrap();
+    let rec = reconcile_effect_with_repair(&e.conn, effect_id)
+        .unwrap()
+        .effect;
     assert_eq!(rec.status.as_str(), "applied");
     assert_eq!(rec.result["host_ref"], "h-recovered");
     let (status, res) = effect_status(&e.conn, effect_id);
@@ -352,8 +354,9 @@ fn crashing_plugin_yields_unknown_then_reconcile_applies() {
 
     // Already-terminal effects are returned untouched.
     assert_eq!(
-        reconcile_effect(&e.conn, effect_id)
+        reconcile_effect_with_repair(&e.conn, effect_id)
             .unwrap()
+            .effect
             .status
             .as_str(),
         "applied"
@@ -606,20 +609,23 @@ fn manual_resolution_only_for_unknown_effects() {
     insert_effect(&e.conn, "a1", "p", "applied", "2020-01-01T00:00:00.000Z");
 
     assert!(matches!(
-        resolve_effect_manual(&e.conn, "u1", true, "  ").unwrap_err(),
+        resolve_effect_manual_with_repair(&e.conn, "u1", true, "  ", None).unwrap_err(),
         Mu3Error::InvalidInput(_)
     ));
     assert_eq!(
-        resolve_effect_manual(&e.conn, "a1", false, "why")
+        resolve_effect_manual_with_repair(&e.conn, "a1", false, "why", None)
             .unwrap_err()
             .code(),
         "EFFECT_NOT_UNKNOWN"
     );
     assert!(matches!(
-        resolve_effect_manual(&e.conn, "nope", false, "why").unwrap_err(),
+        resolve_effect_manual_with_repair(&e.conn, "nope", false, "why", None).unwrap_err(),
         Mu3Error::NotFound(_)
     ));
-    let rec = resolve_effect_manual(&e.conn, "u1", false, "host was never created").unwrap();
+    let rec =
+        resolve_effect_manual_with_repair(&e.conn, "u1", false, "host was never created", None)
+            .unwrap()
+            .effect;
     assert_eq!(rec.status.as_str(), "not_applied");
     assert_eq!(rec.result["reason"], "host was never created");
     assert_eq!(rec.result["manual"], true);
@@ -802,7 +808,7 @@ fn reconcile_refuses_in_flight_pending_effect() {
             [],
         )
         .unwrap();
-    let err = reconcile_effect(&e.conn, "eff-live").unwrap_err();
+    let err = reconcile_effect_with_repair(&e.conn, "eff-live").unwrap_err();
     assert_eq!(err.code(), "EFFECT_STILL_RUNNING", "{err}");
 }
 
@@ -825,11 +831,12 @@ fn manual_resolution_rolls_back_with_audit_insert() {
         )
         .unwrap();
 
-    let err = resolve_effect_manual(&e.conn, "audit", false, "checked manually").unwrap_err();
+    let err = resolve_effect_manual_with_repair(&e.conn, "audit", false, "checked manually", None)
+        .unwrap_err();
     assert!(err.to_string().contains("audit insert failed"));
     assert_eq!(effect_status(&e.conn, "audit").0, "unknown");
     e.conn.execute_batch("DROP TRIGGER fail_audit").unwrap();
-    resolve_effect_manual(&e.conn, "audit", false, "checked manually").unwrap();
+    resolve_effect_manual_with_repair(&e.conn, "audit", false, "checked manually", None).unwrap();
     let (count, body): (i64, String) = e
         .conn
         .query_row(
@@ -875,14 +882,17 @@ fn reconcile_preserves_manual_resolution_during_rpc() {
     let db_path = e._dir.path().join("mu3.db");
     let worker = std::thread::spawn(move || {
         let conn = open_db(&db_path).unwrap();
-        reconcile_effect(&conn, "race").unwrap()
+        reconcile_effect_with_repair(&conn, "race").unwrap().effect
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     while !entered.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(entered.exists());
-    let manual = resolve_effect_manual(&e.conn, "race", false, "provider confirmed").unwrap();
+    let manual =
+        resolve_effect_manual_with_repair(&e.conn, "race", false, "provider confirmed", None)
+            .unwrap()
+            .effect;
     fs::write(resume, []).unwrap();
     let observed = worker.join().unwrap();
     assert_eq!(observed.status, manual.status);

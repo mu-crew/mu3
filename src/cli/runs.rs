@@ -438,11 +438,13 @@ pub(crate) fn run_reobserve(ctx: &Ctx, a: &RunReobserveArgs) -> Result<Out> {
             }),
         ));
     }
-    let diff_repo = if obs.source == "git" {
-        obs.path.as_deref().or(ws.repo.as_deref())
+    let (diff_repo, diff_err) = if obs.source == "git" {
+        (obs.path.as_deref().or(ws.repo.as_deref()), None)
     } else {
-        ensure_head_local(conn, &run, &ws, &obs.head_sha)?;
-        ws.repo.as_deref()
+        match ensure_head_local(conn, &run, &ws, &obs.head_sha) {
+            Ok(()) => (ws.repo.as_deref(), None),
+            Err(e) => (None, Some(e.to_string())),
+        }
     };
     let has_diff = match (run.base_sha.as_deref(), diff_repo) {
         (Some(base), Some(repo)) => Some(git::has_non_empty_diff(
@@ -458,7 +460,8 @@ pub(crate) fn run_reobserve(ctx: &Ctx, a: &RunReobserveArgs) -> Result<Out> {
         &obs.head_sha,
         obs.branch.as_deref(),
         has_diff,
-    )?;
+    )
+    .map_err(|e| with_diff_cause(e, diff_err.as_deref()))?;
     let changed = prev.as_deref() != Some(obs.head_sha.as_str());
     let mut next = vec![];
     if let Some(u) = updated
@@ -476,6 +479,8 @@ pub(crate) fn run_reobserve(ctx: &Ctx, a: &RunReobserveArgs) -> Result<Out> {
             "observed": obs,
             "previous_head_sha": prev,
             "changed": changed,
+            "has_non_empty_diff": has_diff,
+            "diff_error": diff_err,
         }),
         next,
     )
@@ -580,25 +585,8 @@ pub(crate) fn run_settle(ctx: &Ctx, a: &RunSettleArgs) -> Result<Out> {
         head_sha: head.as_deref(),
         has_non_empty_diff: has_diff,
     };
-    let settled = ops::run_settle(conn, &a.run_id, &settle).map_err(|e| match e {
-        Mu3Error::GuardRefused {
-            code: "DIFF_UNVERIFIED",
-            message,
-            mut details,
-            next,
-        } if diff_err.is_some() => {
-            if let Some(obj) = details.as_object_mut() {
-                obj.insert("cause".into(), json!(diff_err));
-            }
-            Mu3Error::GuardRefused {
-                code: "DIFF_UNVERIFIED",
-                message,
-                details,
-                next,
-            }
-        }
-        other => other,
-    })?;
+    let settled = ops::run_settle(conn, &a.run_id, &settle)
+        .map_err(|e| with_diff_cause(e, diff_err.as_deref()))?;
     let run = ops::run_get(conn, &settled.id)?;
 
     let mut next = vec![];
@@ -645,6 +633,21 @@ pub(crate) fn run_settle(ctx: &Ctx, a: &RunSettleArgs) -> Result<Out> {
         }),
         next,
     )
+}
+
+fn with_diff_cause(mut error: Mu3Error, cause: Option<&str>) -> Mu3Error {
+    if let (
+        Mu3Error::GuardRefused {
+            code: "DIFF_UNVERIFIED",
+            details: Value::Object(details),
+            ..
+        },
+        Some(cause),
+    ) = (&mut error, cause)
+    {
+        details.insert("cause".into(), json!(cause));
+    }
+    error
 }
 
 pub(crate) fn judge_clean(
