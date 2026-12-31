@@ -46,6 +46,35 @@ pub fn run_reserve(conn: &Connection, args: &RunReserve<'_>) -> Result<Run> {
     let tx = begin(conn)?;
     let ws = ws_get(&tx, args.ws_name)?;
     require_ws_open(&ws)?;
+    let workspace = args
+        .workspace_id
+        .map(|id| workspace_get(&tx, id))
+        .transpose()?;
+    let workspace_host = workspace.as_ref().and_then(|w| w.host_id);
+    let host_id = args.host_id.or(workspace_host);
+    for id in [
+        args.host_id,
+        workspace_host.filter(|id| Some(*id) != args.host_id),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let host = host_get_by_id(&tx, id)?;
+        require_host_not_releasing(&tx, &host)?;
+        if host.state != HostState::Ready {
+            return Err(refuse(
+                "HOST_NOT_READY",
+                format!(
+                    "host '{}' is {}; it must be ready to take new runs",
+                    host.name, host.state
+                ),
+                json!({ "host": host.name, "state": host.state, "release_in_progress": false }),
+            ));
+        }
+    }
+    let base_sha = args
+        .base_sha
+        .or_else(|| workspace.as_ref().and_then(|w| w.base_sha.as_deref()));
     let unit_id = match args.unit_local_id {
         Some(l) => {
             let u = unit_by_local(&tx, ws.id, l)?;
@@ -68,12 +97,12 @@ pub fn run_reserve(conn: &Connection, args: &RunReserve<'_>) -> Result<Run> {
             args.kind.as_str(),
             args.placement.as_str(),
             args.harness.as_str(),
-            args.host_id,
+            host_id,
             args.env_id,
             args.provider,
             args.model,
             args.subject_sha,
-            args.base_sha,
+            base_sha,
             now_utc()
         ],
     )?;

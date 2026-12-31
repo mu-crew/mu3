@@ -29,38 +29,101 @@ pub fn host_list(conn: &Connection) -> Result<Vec<HostRecord>> {
     qall(&mut stmt, [], host_row)
 }
 
-/// Reserves (write-ahead) a `pending` host row before `host.acquire`. Only a `released` host
-/// of the same name is recycled; any other state (`pending|unknown|ready|draining|degraded`)
-/// is refused, as is a name with an unresolved (`pending|unknown`) host effect: recycling
-/// then could orphan or double-acquire a machine.
-pub fn host_upsert_pending(
-    conn: &Connection,
+/// Reserve a pending host in the same transaction as its acquire effect.
+/// A host name can be reused after release once its effects have settled.
+pub fn host_upsert_pending_in(
+    tx: &Transaction<'_>,
     name: &str,
     plugin_name: &str,
     host_ref: Option<&str>,
     repo: Option<&str>,
     meta: &Value,
 ) -> Result<HostRecord> {
+    host_upsert(
+        tx,
+        name,
+        plugin_name,
+        host_ref,
+        repo,
+        meta,
+        HostState::Pending,
+    )
+}
+
+/// Register a known host, including a reference missing from an older acquire resolution.
+pub fn host_register(
+    conn: &Connection,
+    name: &str,
+    plugin_name: &str,
+    host_ref: &str,
+    repo: Option<&str>,
+) -> Result<HostRecord> {
+    if host_ref.trim().is_empty() {
+        return Err(Mu3Error::InvalidInput("host ref must not be empty".into()));
+    }
+    let tx = begin(conn)?;
+    let host = host_upsert(
+        &tx,
+        name,
+        plugin_name,
+        Some(host_ref),
+        repo,
+        &json!({}),
+        HostState::Ready,
+    )?;
+    tx.commit()?;
+    Ok(host)
+}
+
+fn host_upsert(
+    tx: &Transaction<'_>,
+    name: &str,
+    plugin_name: &str,
+    host_ref: Option<&str>,
+    repo: Option<&str>,
+    meta: &Value,
+    state: HostState,
+) -> Result<HostRecord> {
     if name.trim().is_empty() {
         return Err(Mu3Error::InvalidInput("host name must not be empty".into()));
     }
-    let tx = begin(conn)?;
     let now = now_utc();
     let meta_s = serde_json::to_string(meta)?;
-    let existing: Option<(i64, String)> = tx
-        .query_row("SELECT id, state FROM hosts WHERE name = ?1", [name], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+    let existing: Option<(i64, String, String, String)> = tx
+        .query_row(
+            "SELECT id, state, plugin_name, host_ref FROM hosts WHERE name = ?1",
+            [name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
         .optional()?;
-    if let Some((_, state)) = &existing {
-        if matches!(
-            state.as_str(),
-            "pending" | "unknown" | "ready" | "draining" | "degraded"
-        ) {
+    if let Some((id, prior, plugin, reference)) = &existing {
+        if state == HostState::Ready
+            && matches!(prior.as_str(), "pending" | "unknown" | "ready")
+            && plugin == plugin_name
+            && reference.is_empty()
+        {
+            let applied_acquire: bool = tx.query_row(
+                "SELECT COALESCE((
+                    SELECT method = 'host.acquire' AND status = 'applied'
+                    FROM effects WHERE subject_kind = 'host' AND subject_id = ?1
+                    ORDER BY rowid DESC LIMIT 1
+                ), 0)",
+                [name],
+                |r| r.get(0),
+            )?;
+            if applied_acquire {
+                tx.execute(
+                    "UPDATE hosts SET host_ref = ?2, repo = COALESCE(?3, repo), state = 'ready', updated_at = ?4 WHERE id = ?1",
+                    params![id, host_ref, repo, now],
+                )?;
+                return host_get_by_id(tx, *id);
+            }
+        }
+        if prior != "released" {
             return Err(refuse(
                 "HOST_EXISTS",
-                format!("host '{name}' already exists in state {state}"),
-                json!({ "host": name, "state": state }),
+                format!("host '{name}' already exists in state {prior}"),
+                json!({ "host": name, "state": prior }),
             ));
         }
     }
@@ -81,40 +144,40 @@ pub fn host_upsert_pending(
         ));
     }
     let id = match existing {
-        Some((id, _)) => {
+        Some((id, ..)) => {
             tx.execute(
-                "UPDATE hosts SET plugin_name = ?2, host_ref = ?3, repo = ?4, state = 'pending', meta_json = ?5, updated_at = ?6 WHERE id = ?1",
-                params![id, plugin_name, host_ref.unwrap_or(""), repo, meta_s, now],
+                "UPDATE hosts SET plugin_name = ?2, host_ref = ?3, repo = ?4, state = ?5, meta_json = ?6, updated_at = ?7 WHERE id = ?1",
+                params![id, plugin_name, host_ref.unwrap_or(""), repo, state.as_str(), meta_s, now],
             )?;
             id
         }
         None => {
             tx.execute(
                 "INSERT INTO hosts (name, plugin_name, host_ref, repo, state, meta_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?6)",
-                params![name, plugin_name, host_ref.unwrap_or(""), repo, meta_s, now],
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![name, plugin_name, host_ref.unwrap_or(""), repo, state.as_str(), meta_s, now],
             )?;
             tx.last_insert_rowid()
         }
     };
-    let rec = host_get_by_id(&tx, id)?;
-    tx.commit()?;
-    Ok(rec)
+    host_get_by_id(tx, id)
 }
 
-pub fn host_mark_state(
+/// Compare and update a host under the same writer lock.
+pub fn host_update(
     conn: &Connection,
     name: &str,
-    state: HostState,
     host_ref: Option<&str>,
     meta: Option<&Value>,
+    state: impl FnOnce(&HostRecord) -> Result<Option<HostState>>,
 ) -> Result<HostRecord> {
     let tx = begin(conn)?;
     let host = host_get(&tx, name)?;
-    let meta_s = match meta {
-        Some(m) => Some(serde_json::to_string(m)?),
-        None => None,
+    let Some(state) = state(&host)? else {
+        tx.commit()?;
+        return Ok(host);
     };
+    let meta_s = meta.map(serde_json::to_string).transpose()?;
     tx.execute(
         "UPDATE hosts SET state = ?2, host_ref = COALESCE(?3, host_ref), meta_json = COALESCE(?4, meta_json), updated_at = ?5 WHERE id = ?1",
         params![host.id, state.as_str(), host_ref, meta_s, now_utc()],
@@ -122,6 +185,40 @@ pub fn host_mark_state(
     let rec = host_get_by_id(&tx, host.id)?;
     tx.commit()?;
     Ok(rec)
+}
+
+pub(super) fn require_host_not_releasing(tx: &Transaction<'_>, host: &HostRecord) -> Result<()> {
+    let release: Option<(String, String)> = tx
+        .query_row(
+            "SELECT effect_id, status FROM effects
+             WHERE subject_kind = 'host' AND subject_id = ?1 AND method = 'host.release'
+             AND status IN ('pending','unknown') ORDER BY rowid DESC LIMIT 1",
+            [&host.name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((effect_id, status)) = release else {
+        return Ok(());
+    };
+    let next = if status == "unknown" {
+        vec![NextHint::new(
+            ["mu3", "plugin", "reconcile", &effect_id],
+            "Reconcile the unknown host release",
+        )]
+    } else {
+        vec![]
+    };
+    Err(Mu3Error::GuardRefused {
+        code: "HOST_NOT_READY",
+        message: format!(
+            "host '{}' has an unresolved release effect {effect_id}",
+            host.name
+        ),
+        details: json!({
+            "host": host.name, "state": host.state, "release_in_progress": true, "effect_id": effect_id,
+        }),
+        next,
+    })
 }
 
 pub fn workspace_get(conn: &Connection, id: &str) -> Result<WorkspaceRecord> {
@@ -156,15 +253,25 @@ pub struct WorkspaceInput<'a> {
     pub base_sha: Option<&'a str>,
 }
 
-/// Reserves (write-ahead) a `pending` workspace row before `workspace.prepare`.
+/// Reserve a pending workspace in the same transaction as its prepare effect.
 pub fn workspace_upsert_pending(
-    conn: &Connection,
+    tx: &Transaction<'_>,
     ws_name: &str,
     input: &WorkspaceInput<'_>,
 ) -> Result<WorkspaceRecord> {
-    let tx = begin(conn)?;
-    let ws = ws_get(&tx, ws_name)?;
+    let ws = ws_get(tx, ws_name)?;
     require_ws_open(&ws)?;
+    if let Some(id) = input.host_id {
+        let host = host_get_by_id(tx, id)?;
+        require_host_not_releasing(tx, &host)?;
+        if host.state == HostState::Released {
+            return Err(refuse(
+                "HOST_NOT_READY",
+                format!("host '{}' is released", host.name),
+                json!({ "host": host.name, "state": host.state }),
+            ));
+        }
+    }
     let id = input
         .id
         .map(str::to_string)
@@ -199,9 +306,7 @@ pub fn workspace_upsert_pending(
             )?;
         }
     }
-    let rec = workspace_get(&tx, &id)?;
-    tx.commit()?;
-    Ok(rec)
+    workspace_get(tx, &id)
 }
 
 #[derive(Debug, Clone, Default)]

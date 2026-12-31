@@ -7,33 +7,12 @@ use super::*;
 
 pub(crate) fn run_reserve(ctx: &Ctx, a: &RunReserveArgs) -> Result<Out> {
     let conn = &ctx.conn;
-    let host_id = match &a.host {
-        Some(h) => {
-            let rec = ops::host_get(conn, h)?;
-            if rec.state != HostState::Ready {
-                return Err(guard(
-                    "HOST_NOT_READY",
-                    format!(
-                        "host '{h}' is {}; it must be ready to take new runs",
-                        rec.state
-                    ),
-                    json!({ "host": h, "state": rec.state }),
-                ));
-            }
-            Some(rec.id)
-        }
-        None => None,
-    };
-    let workspace_base_sha = if let Some(w) = &a.workspace_id {
-        ops::workspace_get(conn, w)?.base_sha
-    } else {
-        None
-    };
-    // Do NOT pin base_sha to target_ref at reserve time: if target_ref moves before
-    // worktree creation, no-op work would have a non-empty base..head diff and appear
-    // landed. Local runs compute merge-base(target_ref, HEAD) at bind/settle; plugin
-    // workspace runs inherit workspace.base_sha.
-    let base_sha = workspace_base_sha;
+    let host_id = a
+        .host
+        .as_deref()
+        .map(|h| ops::host_get(conn, h).map(|rec| rec.id))
+        .transpose()?;
+    // A local run computes its base at bind/settle. Workspace runs inherit it at reserve.
     // A review/refute of a code unit judges its current run's head: pin it by default.
     let mut subject_sha = a.subject_sha.clone();
     if subject_sha.is_none() && matches!(a.kind, RunKind::Review | RunKind::Refute) {
@@ -47,7 +26,6 @@ pub(crate) fn run_reserve(ctx: &Ctx, a: &RunReserveArgs) -> Result<Out> {
         }
     }
     let mut r = RunReserve::new(&a.ws, a.kind);
-    r.base_sha = base_sha.as_deref();
     r.unit_local_id = a.unit.as_deref();
     r.wave = a.wave.as_deref();
     r.placement = a.placement;
@@ -460,12 +438,21 @@ pub(crate) fn run_reobserve(ctx: &Ctx, a: &RunReobserveArgs) -> Result<Out> {
             }),
         ));
     }
-    let has_diff = if let (Some(base), Some(p)) = (run.base_sha.as_deref(), obs.path.as_deref()) {
-        Some(git::has_non_empty_diff(Path::new(p), base, &obs.head_sha)?)
-    } else if let (Some(base), Some(r)) = (run.base_sha.as_deref(), ws.repo.as_deref()) {
-        Some(git::has_non_empty_diff(Path::new(r), base, &obs.head_sha)?)
+    let (diff_repo, diff_err) = if obs.source == "git" {
+        (obs.path.as_deref().or(ws.repo.as_deref()), None)
     } else {
-        None
+        match ensure_head_local(conn, &run, &ws, &obs.head_sha) {
+            Ok(()) => (ws.repo.as_deref(), None),
+            Err(e) => (None, Some(e.to_string())),
+        }
+    };
+    let has_diff = match (run.base_sha.as_deref(), diff_repo) {
+        (Some(base), Some(repo)) => Some(git::has_non_empty_diff(
+            Path::new(repo),
+            base,
+            &obs.head_sha,
+        )?),
+        _ => None,
     };
     let (updated, prev) = ops::run_reobserve(
         conn,
@@ -473,7 +460,8 @@ pub(crate) fn run_reobserve(ctx: &Ctx, a: &RunReobserveArgs) -> Result<Out> {
         &obs.head_sha,
         obs.branch.as_deref(),
         has_diff,
-    )?;
+    )
+    .map_err(|e| with_diff_cause(e, diff_err.as_deref()))?;
     let changed = prev.as_deref() != Some(obs.head_sha.as_str());
     let mut next = vec![];
     if let Some(u) = updated
@@ -491,6 +479,8 @@ pub(crate) fn run_reobserve(ctx: &Ctx, a: &RunReobserveArgs) -> Result<Out> {
             "observed": obs,
             "previous_head_sha": prev,
             "changed": changed,
+            "has_non_empty_diff": has_diff,
+            "diff_error": diff_err,
         }),
         next,
     )
@@ -595,25 +585,8 @@ pub(crate) fn run_settle(ctx: &Ctx, a: &RunSettleArgs) -> Result<Out> {
         head_sha: head.as_deref(),
         has_non_empty_diff: has_diff,
     };
-    let settled = ops::run_settle(conn, &a.run_id, &settle).map_err(|e| match e {
-        Mu3Error::GuardRefused {
-            code: "DIFF_UNVERIFIED",
-            message,
-            mut details,
-            next,
-        } if diff_err.is_some() => {
-            if let Some(obj) = details.as_object_mut() {
-                obj.insert("cause".into(), json!(diff_err));
-            }
-            Mu3Error::GuardRefused {
-                code: "DIFF_UNVERIFIED",
-                message,
-                details,
-                next,
-            }
-        }
-        other => other,
-    })?;
+    let settled = ops::run_settle(conn, &a.run_id, &settle)
+        .map_err(|e| with_diff_cause(e, diff_err.as_deref()))?;
     let run = ops::run_get(conn, &settled.id)?;
 
     let mut next = vec![];
@@ -660,6 +633,21 @@ pub(crate) fn run_settle(ctx: &Ctx, a: &RunSettleArgs) -> Result<Out> {
         }),
         next,
     )
+}
+
+fn with_diff_cause(mut error: Mu3Error, cause: Option<&str>) -> Mu3Error {
+    if let (
+        Mu3Error::GuardRefused {
+            code: "DIFF_UNVERIFIED",
+            details: Value::Object(details),
+            ..
+        },
+        Some(cause),
+    ) = (&mut error, cause)
+    {
+        details.insert("cause".into(), json!(cause));
+    }
+    error
 }
 
 pub(crate) fn judge_clean(

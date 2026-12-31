@@ -97,6 +97,10 @@ fn dispatch(cli: Cli) -> (Value, i32) {
 
     let params = serde_json::to_value(&cli.cmd).unwrap_or(Value::Null);
     let hash = ops::receipt_params_hash(&params);
+    let _claim = match ops::receipt_claim(&ctx.conn, &rid, verb, &hash) {
+        Ok(claim) => claim,
+        Err(e) => return (err_json(&e), e.exit_code()),
+    };
     match ops::receipt_begin(&ctx.conn, &rid, verb, &hash) {
         Err(e) => (err_json(&e), e.exit_code()),
         Ok(ReceiptBegin::Replay {

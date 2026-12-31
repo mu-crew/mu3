@@ -2236,28 +2236,34 @@ fn host_crud_lifecycle() {
     let (_d, c) = db();
     insert_plugin(&c, "p");
     assert!(host_list(&c).unwrap().is_empty());
-    let h =
-        host_upsert_pending(&c, "box", "p", None, Some("/srv/repo"), &json!({ "k": 1 })).unwrap();
+    let h = in_transaction(&c, |tx| {
+        host_upsert_pending_in(tx, "box", "p", None, Some("/srv/repo"), &json!({ "k": 1 }))
+    })
+    .unwrap();
     assert_eq!(h.state, HostState::Pending);
     assert_eq!(h.host_ref, "");
     assert_eq!(h.meta["k"], 1);
     // a pending host (acquire in flight / crashed) is NOT recyclable
     refused(
-        host_upsert_pending(&c, "box", "p", Some("ref-0"), None, &json!({})),
+        in_transaction(&c, |tx| {
+            host_upsert_pending_in(tx, "box", "p", Some("ref-0"), None, &json!({}))
+        }),
         "HOST_EXISTS",
     );
-    host_mark_state(&c, "box", HostState::Unknown, None, None).unwrap();
+    host_update(&c, "box", None, None, |_| Ok(Some(HostState::Unknown))).unwrap();
     refused(
-        host_upsert_pending(&c, "box", "p", None, None, &json!({})),
+        in_transaction(&c, |tx| {
+            host_upsert_pending_in(tx, "box", "p", None, None, &json!({}))
+        }),
         "HOST_EXISTS",
     );
 
-    let ready = host_mark_state(
+    let ready = host_update(
         &c,
         "box",
-        HostState::Ready,
         Some("ref-1"),
         Some(&json!({ "arch": "x86" })),
+        |_| Ok(Some(HostState::Ready)),
     )
     .unwrap();
     assert_eq!(ready.state, HostState::Ready);
@@ -2265,59 +2271,86 @@ fn host_crud_lifecycle() {
     assert_eq!(ready.meta["arch"], "x86");
     // live hosts are not clobbered
     refused(
-        host_upsert_pending(&c, "box", "p", None, None, &json!({})),
+        in_transaction(&c, |tx| {
+            host_upsert_pending_in(tx, "box", "p", None, None, &json!({}))
+        }),
         "HOST_EXISTS",
     );
     // partial updates keep fields
-    let drained = host_mark_state(&c, "box", HostState::Draining, None, None).unwrap();
+    let drained = host_update(&c, "box", None, None, |_| Ok(Some(HostState::Draining))).unwrap();
     assert_eq!(drained.host_ref, "ref-1");
     assert_eq!(drained.meta["arch"], "x86");
-    host_mark_state(&c, "box", HostState::Released, None, None).unwrap();
+    host_update(&c, "box", None, None, |_| Ok(Some(HostState::Released))).unwrap();
     // released can be re-acquired
-    let re = host_upsert_pending(&c, "box", "p", None, None, &json!({})).unwrap();
+    let re = in_transaction(&c, |tx| {
+        host_upsert_pending_in(tx, "box", "p", None, None, &json!({}))
+    })
+    .unwrap();
     assert_eq!(re.id, h.id);
     assert_eq!(re.state, HostState::Pending);
     assert_eq!(host_list(&c).unwrap().len(), 1);
     assert_eq!(host_get(&c, "box").unwrap().id, h.id);
     assert!(matches!(host_get(&c, "ghost"), Err(Mu3Error::NotFound(_))));
     assert!(matches!(
-        host_mark_state(&c, "ghost", HostState::Ready, None, None),
+        host_update(&c, "ghost", None, None, |_| Ok(Some(HostState::Ready))),
         Err(Mu3Error::NotFound(_))
     ));
     // unknown plugin violates the FK
-    assert!(host_upsert_pending(&c, "bad", "nope", None, None, &json!({})).is_err());
+    assert!(in_transaction(&c, |tx| host_upsert_pending_in(
+        tx,
+        "bad",
+        "nope",
+        None,
+        None,
+        &json!({})
+    ))
+    .is_err());
+}
+
+fn in_transaction<T>(
+    conn: &rusqlite::Connection,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> mu3::error::Result<T>,
+) -> mu3::error::Result<T> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let result = f(&tx)?;
+    tx.commit()?;
+    Ok(result)
 }
 
 #[test]
 fn workspace_crud_lifecycle() {
     let (_d, c) = setup();
     insert_plugin(&c, "p");
-    let host = host_upsert_pending(&c, "box", "p", Some("r"), None, &json!({})).unwrap();
-    let w = workspace_upsert_pending(
-        &c,
-        "w",
-        &WorkspaceInput {
-            id: Some("eff-1"),
-            host_id: Some(host.id),
-            plugin_name: Some("p"),
-            path: "/pending/path",
-            branch: Some("mu3/x"),
-            base_sha: Some("b0"),
-        },
-    )
+    let host = host_register(&c, "box", "p", "r", None).unwrap();
+    let w = in_transaction(&c, |tx| {
+        workspace_upsert_pending(
+            tx,
+            "w",
+            &WorkspaceInput {
+                id: Some("eff-1"),
+                host_id: Some(host.id),
+                plugin_name: Some("p"),
+                path: "/pending/path",
+                branch: Some("mu3/x"),
+                base_sha: Some("b0"),
+            },
+        )
+    })
     .unwrap();
     assert_eq!(w.id, "eff-1");
     assert_eq!(w.state, WorkspaceState::Pending);
     // pending upsert is idempotent
-    workspace_upsert_pending(
-        &c,
-        "w",
-        &WorkspaceInput {
-            id: Some("eff-1"),
-            path: "/p2",
-            ..Default::default()
-        },
-    )
+    in_transaction(&c, |tx| {
+        workspace_upsert_pending(
+            tx,
+            "w",
+            &WorkspaceInput {
+                id: Some("eff-1"),
+                path: "/p2",
+                ..Default::default()
+            },
+        )
+    })
     .unwrap();
     let active = workspace_mark_state(
         &c,
@@ -2335,26 +2368,30 @@ fn workspace_crud_lifecycle() {
     assert_eq!(active.head_sha.as_deref(), Some("h1"));
     // non-pending ids cannot be re-reserved
     refused(
-        workspace_upsert_pending(
-            &c,
-            "w",
-            &WorkspaceInput {
-                id: Some("eff-1"),
-                path: "/x",
-                ..Default::default()
-            },
-        ),
+        in_transaction(&c, |tx| {
+            workspace_upsert_pending(
+                tx,
+                "w",
+                &WorkspaceInput {
+                    id: Some("eff-1"),
+                    path: "/x",
+                    ..Default::default()
+                },
+            )
+        }),
         "WORKSPACE_EXISTS",
     );
     // minted ids
-    let minted = workspace_upsert_pending(
-        &c,
-        "w",
-        &WorkspaceInput {
-            path: "/m",
-            ..Default::default()
-        },
-    )
+    let minted = in_transaction(&c, |tx| {
+        workspace_upsert_pending(
+            tx,
+            "w",
+            &WorkspaceInput {
+                path: "/m",
+                ..Default::default()
+            },
+        )
+    })
     .unwrap();
     assert_eq!(minted.id.len(), 36);
     assert_eq!(workspace_list(&c, Some("w")).unwrap().len(), 2);
@@ -2399,14 +2436,16 @@ fn workspace_crud_lifecycle() {
     )
     .unwrap();
     refused(
-        workspace_upsert_pending(
-            &c,
-            "w",
-            &WorkspaceInput {
-                path: "/z",
-                ..Default::default()
-            },
-        ),
+        in_transaction(&c, |tx| {
+            workspace_upsert_pending(
+                tx,
+                "w",
+                &WorkspaceInput {
+                    path: "/z",
+                    ..Default::default()
+                },
+            )
+        }),
         "WORKSTREAM_CLOSED",
     );
 }
@@ -2479,14 +2518,22 @@ fn host_upsert_refuses_unresolved_effect_for_host() {
         .unwrap();
         // Even with no host row at all (or a released one), an unresolved effect blocks reuse.
         refused(
-            host_upsert_pending(&c, &name, "p", None, None, &json!({})),
+            in_transaction(&c, |tx| {
+                host_upsert_pending_in(tx, &name, "p", None, None, &json!({}))
+            }),
             "HOST_EFFECT_UNRESOLVED",
         );
     }
     // A released host with no unresolved effects is recyclable.
-    host_upsert_pending(&c, "free", "p", None, None, &json!({})).unwrap();
-    host_mark_state(&c, "free", HostState::Released, None, None).unwrap();
-    host_upsert_pending(&c, "free", "p", None, None, &json!({})).unwrap();
+    in_transaction(&c, |tx| {
+        host_upsert_pending_in(tx, "free", "p", None, None, &json!({}))
+    })
+    .unwrap();
+    host_update(&c, "free", None, None, |_| Ok(Some(HostState::Released))).unwrap();
+    in_transaction(&c, |tx| {
+        host_upsert_pending_in(tx, "free", "p", None, None, &json!({}))
+    })
+    .unwrap();
 }
 
 #[test]
@@ -2605,18 +2652,20 @@ fn non_wave_work_settle_refused_while_another_arm_is_kept() {
 fn run_bind_and_settle_carry_workspace_and_session_without_raw_sql() {
     let (_d, c) = setup();
     insert_plugin(&c, "p");
-    let wsp = workspace_upsert_pending(
-        &c,
-        "w",
-        &WorkspaceInput {
-            id: None,
-            host_id: None,
-            plugin_name: Some("p"),
-            path: "",
-            branch: None,
-            base_sha: Some("b"),
-        },
-    )
+    let wsp = in_transaction(&c, |tx| {
+        workspace_upsert_pending(
+            tx,
+            "w",
+            &WorkspaceInput {
+                id: None,
+                host_id: None,
+                plugin_name: Some("p"),
+                path: "",
+                branch: None,
+                base_sha: Some("b"),
+            },
+        )
+    })
     .unwrap();
     add(&c, "u", UnitKind::Finding);
     let mut a = RunReserve::new("w", RunKind::Explore);
