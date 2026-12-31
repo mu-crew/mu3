@@ -1,6 +1,5 @@
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -15,19 +14,10 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use tempfile::{tempdir, TempDir};
 
-const TEMPLATE: &str = r#"#!/bin/sh
-# @VERSION@
-read -r line
-id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-eid=$(printf '%s' "$line" | sed -n 's/.*"effect_id":"\([^"]*\)".*/\1/p')
-case "$line" in
-  *'"method":"plugin.hello"'*)
-    printf '{"jsonrpc":"2.0","id":%s,"result":{"protocol":1,"name":"fake","version":"0.1","seams":{"host":{"harnesses":["*"],"idempotent_effects":true},"link":{"harnesses":["*"],"idempotent_effects":true},"workspace":{"harnesses":["*"],"idempotent_effects":true}}}}\n' "$id" ;;
-@ARMS@
-  *)
-    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"method not found"}}\n' "$id" ;;
-esac
-"#;
+mod common {
+    pub mod plugin;
+}
+use common::plugin::{create_exe, script};
 
 struct Env {
     _dir: TempDir,
@@ -50,26 +40,32 @@ fn env() -> Env {
 
 fn write_exe(path: &Path, content: &str, mode: u32) {
     let _ = fs::remove_file(path);
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(path)
-        .unwrap();
-    f.write_all(content.as_bytes()).unwrap();
-    f.sync_all().unwrap();
-    drop(f);
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-}
-
-fn script(arms: &str, version: &str) -> String {
-    TEMPLATE
-        .replace("@ARMS@", arms)
-        .replace("@VERSION@", version)
+    create_exe(path, content, mode);
 }
 
 fn argv(p: &Path) -> Vec<String> {
     vec![p.display().to_string()]
+}
+
+/// Register a fake plugin that answers `arms`, as `fake`.
+fn install(e: &Env, arms: &str) {
+    let p = e.bin_dir.join("plug");
+    write_exe(&p, &script(arms, "v1"), 0o700);
+    register_plugin(&e.conn, "fake", &argv(&p), false).unwrap();
+}
+
+/// `host.acquire` on `fake` without a workstream or subject.
+fn acquire(e: &Env, params: Value, timeout_secs: u64) -> mu3::error::Result<(String, Value)> {
+    call_mutating_rpc(
+        &e.conn,
+        "fake",
+        "host.acquire",
+        None,
+        None,
+        None,
+        params,
+        Some(timeout_secs),
+    )
 }
 
 const ACQUIRE_OK: &str = r#"  *'"method":"host.acquire"'*)
@@ -185,17 +181,7 @@ fn hello_handshake_registers_plugin_and_digest_change_is_refused_until_update() 
         .collect::<Vec<_>>();
     assert_eq!(err.next_hints()[0].argv, expected);
     // mutating calls refuse too and leave no effect row behind.
-    let err = call_mutating_rpc(
-        &e.conn,
-        "fake",
-        "host.acquire",
-        None,
-        None,
-        None,
-        json!({}),
-        Some(5),
-    )
-    .unwrap_err();
+    let err = acquire(&e, json!({}), 5).unwrap_err();
     assert_eq!(err.code(), "PLUGIN_DIGEST_CHANGED");
     let n: i64 = e
         .conn
@@ -250,9 +236,7 @@ fn register_rejects_bad_hello_and_relative_path() {
 #[test]
 fn host_acquire_write_ahead_effect_becomes_applied() {
     let e = env();
-    let p = e.bin_dir.join("plug");
-    write_exe(&p, &script(ACQUIRE_OK, "v1"), 0o700);
-    register_plugin(&e.conn, "fake", &argv(&p), false).unwrap();
+    install(&e, ACQUIRE_OK);
 
     let (effect_id, result) = call_mutating_rpc(
         &e.conn,
@@ -312,21 +296,9 @@ fn crashing_plugin_yields_unknown_then_reconcile_applies() {
     exit 7 ;;
   *'"method":"effect.reconcile"'*)
     printf '{"jsonrpc":"2.0","id":%s,"result":{"state":"applied","result":{"host_ref":"h-recovered"}}}\n' "$id" ;;"#;
-    let p = e.bin_dir.join("plug");
-    write_exe(&p, &script(arms, "v1"), 0o700);
-    register_plugin(&e.conn, "fake", &argv(&p), false).unwrap();
+    install(&e, arms);
 
-    let err = call_mutating_rpc(
-        &e.conn,
-        "fake",
-        "host.acquire",
-        None,
-        None,
-        None,
-        json!({ "name": "x" }),
-        Some(10),
-    )
-    .unwrap_err();
+    let err = acquire(&e, json!({ "name": "x" }), 10).unwrap_err();
     let Mu3Error::EffectOutcomeUnknown {
         effect_id,
         plugin,
@@ -374,22 +346,10 @@ fn timeout_kills_process_group_and_marks_unknown() {
     wait ;;"#,
         pidfile.display()
     );
-    let p = e.bin_dir.join("plug");
-    write_exe(&p, &script(&arms, "v1"), 0o700);
-    register_plugin(&e.conn, "fake", &argv(&p), false).unwrap();
+    install(&e, &arms);
 
     let t0 = Instant::now();
-    let err = call_mutating_rpc(
-        &e.conn,
-        "fake",
-        "host.acquire",
-        None,
-        None,
-        None,
-        json!({}),
-        Some(1),
-    )
-    .unwrap_err();
+    let err = acquire(&e, json!({}), 1).unwrap_err();
     assert!(
         t0.elapsed() < Duration::from_secs(15),
         "took {:?}",
@@ -427,20 +387,8 @@ fn invalid_json_response_is_unknown_effect() {
     let e = env();
     let arms = r#"  *'"method":"host.acquire"'*)
     echo 'this is not json' ;;"#;
-    let p = e.bin_dir.join("plug");
-    write_exe(&p, &script(arms, "v1"), 0o700);
-    register_plugin(&e.conn, "fake", &argv(&p), false).unwrap();
-    let err = call_mutating_rpc(
-        &e.conn,
-        "fake",
-        "host.acquire",
-        None,
-        None,
-        None,
-        json!({}),
-        Some(5),
-    )
-    .unwrap_err();
+    install(&e, arms);
+    let err = acquire(&e, json!({}), 5).unwrap_err();
     let Mu3Error::EffectOutcomeUnknown { effect_id, .. } = &err else {
         panic!("{err:?}")
     };
@@ -458,22 +406,10 @@ fn rpc_error_codes_map_to_typed_errors() {
     printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32003,"message":"no such host"}}\n' "$id" ;;
   *'"method":"link.check"'*)
     printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32004,"message":"ssh refused"}}\n' "$id" ;;"#;
-    let p = e.bin_dir.join("plug");
-    write_exe(&p, &script(arms, "v1"), 0o700);
-    register_plugin(&e.conn, "fake", &argv(&p), false).unwrap();
+    install(&e, arms);
 
     // -32002 on a mutating call -> HumanNeeded (exit 3), effect not_applied.
-    let err = call_mutating_rpc(
-        &e.conn,
-        "fake",
-        "host.acquire",
-        None,
-        None,
-        None,
-        json!({}),
-        Some(5),
-    )
-    .unwrap_err();
+    let err = acquire(&e, json!({}), 5).unwrap_err();
     assert!(
         matches!(
             err,
@@ -535,9 +471,7 @@ fn typed_helpers_parse_results() {
     printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"latency_ms":12,"detail":"fine"}}\n' "$id" ;;
   *'"method":"workspace.status"'*)
     printf '{"jsonrpc":"2.0","id":%s,"result":{"head_sha":"abc123","branch":"b","detached":false,"dirty":true,"untracked_count":2,"observed_at":"2026-01-01T00:00:00.000Z"}}\n' "$id" ;;"#;
-    let p = e.bin_dir.join("plug");
-    write_exe(&p, &script(arms, "v1"), 0o700);
-    register_plugin(&e.conn, "fake", &argv(&p), false).unwrap();
+    install(&e, arms);
     let lc = link_check(&e.conn, "fake", "h").unwrap();
     assert!(lc.ok);
     assert_eq!(lc.latency_ms, Some(12.0));
@@ -552,9 +486,7 @@ fn child_env_is_scrubbed_to_allowlist() {
     let e = env();
     let arms = r#"  *'"method":"link.check"'*)
     printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"detail":"path=%s secret=[%s]"}}\n' "$id" "${PATH:+set}" "${MU3_TEST_SECRET_XYZ:-}" ;;"#;
-    let p = e.bin_dir.join("plug");
-    write_exe(&p, &script(arms, "v1"), 0o700);
-    register_plugin(&e.conn, "fake", &argv(&p), false).unwrap();
+    install(&e, arms);
     std::env::set_var("MU3_TEST_SECRET_XYZ", "leak");
     let lc = link_check(&e.conn, "fake", "h").unwrap();
     std::env::remove_var("MU3_TEST_SECRET_XYZ");
@@ -634,9 +566,7 @@ fn manual_resolution_only_for_unknown_effects() {
 #[test]
 fn remove_plugin_refuses_while_in_use() {
     let e = env();
-    let p = e.bin_dir.join("plug");
-    write_exe(&p, &script("", "v1"), 0o700);
-    register_plugin(&e.conn, "fake", &argv(&p), false).unwrap();
+    install(&e, "");
 
     insert_effect(&e.conn, "e1", "fake", "unknown", "2020-01-01T00:00:00.000Z");
     let err = remove_plugin(&e.conn, "fake").unwrap_err();
@@ -714,9 +644,7 @@ fn workspace_status_requires_explicit_dirty() {
     let e = env();
     let arms = r#"  *'"method":"workspace.status"'*)
     printf '{"jsonrpc":"2.0","id":%s,"result":{"head_sha":"abc123","branch":"b","detached":false,"untracked_count":0}}\n' "$id" ;;"#;
-    let p = e.bin_dir.join("plug");
-    write_exe(&p, &script(arms, "v1"), 0o700);
-    register_plugin(&e.conn, "fake", &argv(&p), false).unwrap();
+    install(&e, arms);
     let err = workspace_status(&e.conn, "fake", Some("h"), "/w").unwrap_err();
     assert_eq!(err.code(), "PLUGIN_BAD_RESPONSE", "{err}");
 }
@@ -731,9 +659,7 @@ fn before_spawn_callback_runs_after_effect_insert_and_before_child_spawn() {
     printf '{{"jsonrpc":"2.0","id":%s,"result":{{"host_ref":"h-%s"}}}}\n' "$id" "$eid" ;;"#,
         m = marker.display()
     );
-    let p = e.bin_dir.join("plug");
-    write_exe(&p, &script(&arms, "v1"), 0o700);
-    register_plugin(&e.conn, "fake", &argv(&p), false).unwrap();
+    install(&e, &arms);
 
     let seen = std::cell::RefCell::new(None::<String>);
     let cb = |eid: &str| -> mu3::error::Result<()> {
@@ -796,9 +722,7 @@ fn before_spawn_callback_runs_after_effect_insert_and_before_child_spawn() {
 #[test]
 fn reconcile_refuses_in_flight_pending_effect() {
     let e = env();
-    let p = e.bin_dir.join("plug");
-    write_exe(&p, &script("", "v1"), 0o700);
-    register_plugin(&e.conn, "fake", &argv(&p), false).unwrap();
+    install(&e, "");
     e.conn
         .execute(
             "INSERT INTO effects (effect_id, workstream_id, plugin_name, method, subject_kind, subject_id,

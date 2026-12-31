@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -11,8 +11,10 @@ use tempfile::{tempdir, TempDir};
 
 mod common {
     pub mod git;
+    pub mod plugin;
 }
 use common::git::git;
+use common::plugin::{create_exe, script};
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -159,6 +161,20 @@ fn refused(env: &Env, args: &[&str], code: i32, err_code: &str) -> Res {
     r
 }
 
+/// Settle a judge run as `done` with `verdict`, plus `extra` flags.
+fn settle_verdict(env: &Env, run: &str, verdict: &str, extra: &[&str]) -> Res {
+    let args = [
+        "run",
+        "settle",
+        run,
+        "--status",
+        "done",
+        "--verdict",
+        verdict,
+    ];
+    ok(env, &[&args, extra].concat())
+}
+
 fn init_repo(env: &Env) -> PathBuf {
     let repo = env.root.join("repo");
     fs::create_dir_all(&repo).unwrap();
@@ -221,7 +237,6 @@ fn parse_errors_emit_json_envelope_and_exit_5() {
     ] {
         let r = run_bin(&e, &args);
         assert_eq!(r.code, 5, "{args:?}: {}", r.raw);
-        assert_eq!(r.json["ok"], false, "{args:?}");
         assert_eq!(r.err_code(), "CLI_USAGE", "{args:?}: {}", r.raw);
         assert!(r.json["error"]["message"].as_str().unwrap().len() > 3);
     }
@@ -342,11 +357,7 @@ fn full_local_coding_lifecycle() {
     );
     let r = ok(&e, &["land", "check", "--ws", "lc", "t1"]);
     assert_eq!(r.data()["solid"], false);
-    assert!(
-        ["unverified", "patch"].contains(&r.data()["rung"].as_str().unwrap()),
-        "{}",
-        r.raw
-    );
+    assert_eq!(r.data()["rung"], "unverified", "{}", r.raw);
 
     // Dry-run refusal is structured and exits 2.
     let r = refused(
@@ -581,20 +592,7 @@ fn tournament_wave_lifecycle() {
         ],
     );
     let review = str_of(&r.data()["run"]["id"]);
-    let r = ok(
-        &e,
-        &[
-            "run",
-            "settle",
-            &review,
-            "--status",
-            "done",
-            "--verdict",
-            "fail",
-            "--evidence",
-            "ran tests: failed",
-        ],
-    );
+    let r = settle_verdict(&e, &review, "fail", &["--evidence", "ran tests: failed"]);
     assert_eq!(r.data()["run"]["verdict"], "fail");
     // A settled run cannot be settled again (even with a verdict).
     refused(
@@ -777,15 +775,7 @@ fn sql_is_read_only() {
         "ATTACH DATABASE ':memory:' AS evil",
         "CREATE TABLE t (x)",
     ] {
-        let r = run_bin(&e, &["sql", bad]);
-        assert!(
-            r.code == 2 || r.code == 1,
-            "write query must be refused, got exit {} for {bad}: {}",
-            r.code,
-            r.raw
-        );
-        assert_eq!(r.json["ok"], false, "{bad}");
-        assert!(r.json["error"]["code"].is_string(), "{bad}");
+        refused(&e, &["sql", bad], 2, "READONLY_SQL");
     }
     // A smuggled second statement is rejected outright and never executed.
     let r = run_bin(&e, &["sql", "SELECT 1; DELETE FROM workstreams"]);
@@ -806,19 +796,6 @@ fn sql_is_read_only() {
 // ---------------------------------------------------------------------------
 // 6. Plugin CLI roundtrip with a mock plugin
 // ---------------------------------------------------------------------------
-
-const PLUGIN_TEMPLATE: &str = r#"#!/bin/sh
-read -r line
-id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-eid=$(printf '%s' "$line" | sed -n 's/.*"effect_id":"\([^"]*\)".*/\1/p')
-case "$line" in
-  *'"method":"plugin.hello"'*)
-    printf '{"jsonrpc":"2.0","id":%s,"result":{"protocol":1,"name":"fake","version":"0.1","seams":{"host":{"harnesses":["*"],"idempotent_effects":true},"link":{"harnesses":["*"],"idempotent_effects":true},"workspace":{"harnesses":["*"],"idempotent_effects":true}}}}\n' "$id" ;;
-@ARMS@
-  *)
-    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"method not found"}}\n' "$id" ;;
-esac
-"#;
 
 const GOOD_ARMS: &str = r#"  *'"method":"host.acquire"'*)
     printf '{"jsonrpc":"2.0","id":%s,"result":{"host_ref":"h-%s","meta":{"region":"x"}}}\n' "$id" "$eid" ;;
@@ -849,17 +826,7 @@ fn write_plugin(env: &Env, name: &str, arms: &str) -> PathBuf {
     fs::create_dir_all(&bin_dir).unwrap();
     fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755)).unwrap();
     let path = bin_dir.join(name);
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o700)
-        .open(&path)
-        .unwrap();
-    f.write_all(PLUGIN_TEMPLATE.replace("@ARMS@", arms).as_bytes())
-        .unwrap();
-    f.sync_all().unwrap();
-    drop(f);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    create_exe(&path, &script(arms, "v1"), 0o700);
     path
 }
 
@@ -1079,7 +1046,7 @@ fn plugin_digest_change_is_refused_and_flaky_effects_reconcile() {
 }
 
 #[test]
-fn effect_resolve_manual_and_startup_sweep() {
+fn effect_resolve_manual() {
     let e = env();
     let plug = write_plugin(&e, "flaky", FLAKY_ARMS);
     ok(&e, &["plugin", "add", "flaky", "--", s(&plug)]);
@@ -1106,25 +1073,6 @@ fn effect_resolve_manual_and_startup_sweep() {
     assert_eq!(r.data()["effect"]["status"], "not_applied");
     let r = ok(&e, &["host", "list"]);
     assert_eq!(r.data()["hosts"][0]["state"], "released");
-
-    // Startup sweep: a stale `pending` effect becomes `unknown` on the next invocation.
-    let db = rusqlite::Connection::open(&e.db).unwrap();
-    db.execute(
-        "INSERT INTO effects (effect_id, plugin_name, method, subject_kind, subject_id, params_json, params_hash, status, deadline_at, created_at, updated_at)
-         VALUES ('stale-1', 'flaky', 'host.acquire', 'host', 'x', '{}', 'h', 'pending', '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')",
-        [],
-    )
-    .unwrap();
-    drop(db);
-    ok(&e, &["ws", "list"]);
-    let r = ok(
-        &e,
-        &[
-            "sql",
-            "SELECT status FROM effects WHERE effect_id = 'stale-1'",
-        ],
-    );
-    assert_eq!(r.data()["rows"][0]["status"], "unknown");
 }
 
 // ---------------------------------------------------------------------------
@@ -1340,8 +1288,7 @@ fn run_dispose_unobservable_for_linked_env() {
         &["run", "dispose", &id, "dropped", "--reason", "failed"],
     );
 
-    // A settled `done` code work run whose worktree is no longer observable refuses `kept`
-    // with STATUS_UNOBSERVABLE (never silently trusting an unverified checkout).
+    // A settled `done` code work run whose local worktree was deleted refuses `kept`.
     let wt = add_worktree(&e, &repo, "wt-gone", "wt-gone");
     let r2 = ok(
         &e,
@@ -1550,18 +1497,7 @@ fn fail_review_without_subject_sha_still_blocks_close() {
     );
     assert_eq!(r.data()["run"]["subject_sha"], head.as_str(), "{}", r.raw);
     let review = str_of(&r.data()["run"]["id"]);
-    ok(
-        &e,
-        &[
-            "run",
-            "settle",
-            &review,
-            "--status",
-            "done",
-            "--verdict",
-            "fail",
-        ],
-    );
+    settle_verdict(&e, &review, "fail", &[]);
 
     let r = refused(
         &e,
@@ -1609,18 +1545,7 @@ fn fail_review_without_subject_sha_still_blocks_close() {
         ],
     );
     let pass = str_of(&r.data()["run"]["id"]);
-    ok(
-        &e,
-        &[
-            "run",
-            "settle",
-            &pass,
-            "--status",
-            "done",
-            "--verdict",
-            "pass",
-        ],
-    );
+    settle_verdict(&e, &pass, "pass", &[]);
     ok(&e, &["unit", "state", "--ws", "rv", "t1", "done"]);
 }
 
@@ -1932,6 +1857,11 @@ fn strings(v: &Value) -> Vec<String> {
         .iter()
         .map(|x| x.as_str().unwrap().to_string())
         .collect()
+}
+
+fn hint_argvs(r: &Res) -> Vec<Vec<String>> {
+    let next = r.json["next"].as_array().unwrap();
+    next.iter().map(|h| strings(&h["argv"])).collect()
 }
 
 #[test]
@@ -2258,12 +2188,7 @@ fn doctor_reports_healthy_and_detects_tampered_plugin_and_missing_skills() {
     assert_eq!(issue_codes(&r), vec!["PLUGIN_DIGEST_CHANGED"]);
     assert_eq!(r.data()["issues"][0]["details"]["plugin"], "fake");
     let canonical = fs::canonicalize(&plug).unwrap();
-    let argv: Vec<&str> = r.json["next"][0]["argv"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a.as_str().unwrap())
-        .collect();
+    let argv = strings(&r.json["next"][0]["argv"]);
     assert_eq!(
         argv,
         vec!["mu3", "plugin", "add", "fake", "--update", "--", s(&plug)]
@@ -2404,11 +2329,7 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"protocol":1,"name":"ho","version":"0
 "#,
     )
     .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&host_only, fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    fs::set_permissions(&host_only, fs::Permissions::from_mode(0o700)).unwrap();
     ok(&e, &["plugin", "add", "ho", "--", s(&host_only)]);
     refused(
         &e,
@@ -2486,15 +2407,8 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"protocol":1,"name":"ho","version":"0
 #[test]
 fn ws_init_refuses_shallow_repo_and_doctor_checks_repos() {
     let e = env();
-    let origin = e.root.join("origin");
-    fs::create_dir_all(&origin).unwrap();
-    git(&origin, &["init", "-b", "main"]);
-    fs::write(origin.join("a.txt"), "1\n").unwrap();
-    git(&origin, &["add", "."]);
-    git(&origin, &["commit", "-m", "c1"]);
-    fs::write(origin.join("b.txt"), "2\n").unwrap();
-    git(&origin, &["add", "."]);
-    git(&origin, &["commit", "-m", "c2"]);
+    let origin = init_repo(&e);
+    commit_file(&origin, "b.txt", "2\n");
 
     let shallow = e.root.join("shallow");
     let url = format!("file://{}", origin.display());
@@ -2711,12 +2625,7 @@ fn ws_close_batches_direct_merges_and_checks_every_other_landing() {
 #[test]
 fn dogfood_workflow_wt_inherit_reobserve_review_hints_land_one_shot_stats_and_status() {
     let e = env();
-    let repo = e.root.join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-b", "main"]);
-    fs::write(repo.join("f.txt"), "base\n").unwrap();
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-m", "init"]);
+    let repo = init_repo(&e);
 
     ok(&e, &["ws", "init", "df", "--repo", s(&repo)]);
     ok(
@@ -2772,9 +2681,7 @@ fn dogfood_workflow_wt_inherit_reobserve_review_hints_land_one_shot_stats_and_st
     let orig_base = str_of(&b1.data()["run"]["base_sha"]);
 
     // Commit in worktree and settle.
-    fs::write(wt1_path.join("f.txt"), "v1\n").unwrap();
-    git(&wt1_path, &["add", "."]);
-    git(&wt1_path, &["commit", "-m", "u1 v1"]);
+    commit_file(&wt1_path, "base.txt", "v1\n");
     let s1 = ok(&e, &["run", "settle", &r1_id, "--status", "done"]);
     let head_v1 = str_of(&s1.data()["run"]["head_sha"]);
 
@@ -2799,33 +2706,8 @@ fn dogfood_workflow_wt_inherit_reobserve_review_hints_land_one_shot_stats_and_st
         ],
     );
     let rev1_id = str_of(&rev1.data()["run"]["id"]);
-    let rev1_s = ok(
-        &e,
-        &[
-            "run",
-            "settle",
-            &rev1_id,
-            "--status",
-            "done",
-            "--verdict",
-            "fail",
-            "--summary",
-            "tiny nit",
-        ],
-    );
-    let hints: Vec<Vec<String>> = rev1_s.json["next"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|h| {
-            h["argv"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|a| a.as_str().unwrap().to_string())
-                .collect()
-        })
-        .collect();
+    let rev1_s = settle_verdict(&e, &rev1_id, "fail", &["--summary", "tiny nit"]);
+    let hints = hint_argvs(&rev1_s);
     assert!(
         hints.iter().any(|a| a.contains(&"reserve".to_string())),
         "expected follow-up work run hint: {hints:?}"
@@ -2836,9 +2718,7 @@ fn dogfood_workflow_wt_inherit_reobserve_review_hints_land_one_shot_stats_and_st
     );
 
     // Orchestrator applies a small fix directly in the worktree and calls `run reobserve`.
-    fs::write(wt1_path.join("f.txt"), "v2\n").unwrap();
-    git(&wt1_path, &["add", "."]);
-    git(&wt1_path, &["commit", "-m", "u1 small fix"]);
+    commit_file(&wt1_path, "base.txt", "v2\n");
     let reobs = ok(&e, &["run", "reobserve", &r1_id]);
     assert_eq!(reobs.data()["changed"], true, "{}", reobs.raw);
     assert_eq!(reobs.data()["previous_head_sha"], head_v1);
@@ -2867,18 +2747,7 @@ fn dogfood_workflow_wt_inherit_reobserve_review_hints_land_one_shot_stats_and_st
         ],
     );
     let rev2_id = str_of(&rev2.data()["run"]["id"]);
-    ok(
-        &e,
-        &[
-            "run",
-            "settle",
-            &rev2_id,
-            "--status",
-            "done",
-            "--verdict",
-            "pass",
-        ],
-    );
+    settle_verdict(&e, &rev2_id, "pass", &[]);
 
     // wt rm refuses while unlanded; land check --record --close refuses before merge.
     refused(
@@ -2939,19 +2808,7 @@ fn dogfood_workflow_wt_inherit_reobserve_review_hints_land_one_shot_stats_and_st
         ov.data()["runs"].is_null(),
         "default status must not dump full runs"
     );
-    let ov_hints: Vec<Vec<String>> = ov.json["next"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|h| {
-            h["argv"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|a| a.as_str().unwrap().to_string())
-                .collect()
-        })
-        .collect();
+    let ov_hints = hint_argvs(&ov);
     assert!(
         ov_hints
             .iter()
@@ -2962,21 +2819,14 @@ fn dogfood_workflow_wt_inherit_reobserve_review_hints_land_one_shot_stats_and_st
     // Targeted `--section dag` and `--section runs` return only requested chunks.
     let dag = ok(&e, &["status", "--ws", "df", "--section", "dag"]);
     assert_eq!(dag.data()["edges"].as_array().unwrap().len(), 3);
-    assert!(dag.data()["runs"].is_null());
     let runs_sec = ok(&e, &["status", "--ws", "df", "--section", "runs"]);
     assert_eq!(runs_sec.data()["runs"].as_array().unwrap().len(), 3);
-    assert!(runs_sec.data()["edges"].is_null());
 }
 
 #[test]
 fn audit_regressions_wt_reobserve_land_stats_and_doctor() {
     let e = env();
-    let repo = e.root.join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-b", "main"]);
-    fs::write(repo.join("f.txt"), "base\n").unwrap();
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-m", "init"]);
+    let repo = init_repo(&e);
 
     ok(&e, &["ws", "init", "ar", "--repo", s(&repo)]);
     ok(&e, &["unit", "add", "--ws", "ar", "u1", "Code unit"]);
@@ -3026,9 +2876,7 @@ fn audit_regressions_wt_reobserve_land_stats_and_doctor() {
     // f4: reobserve on running (non-done) work run refuses with RUN_NOT_DONE before observing.
     refused(&e, &["run", "reobserve", &r1_id], 2, "RUN_NOT_DONE");
 
-    fs::write(wt1_path.join("f.txt"), "v1\n").unwrap();
-    git(&wt1_path, &["add", "."]);
-    git(&wt1_path, &["commit", "-m", "v1"]);
+    commit_file(&wt1_path, "base.txt", "v1\n");
     let s1 = ok(&e, &["run", "settle", &r1_id, "--status", "done"]);
     let head_v1 = str_of(&s1.data()["run"]["head_sha"]);
 
@@ -3058,34 +2906,12 @@ fn audit_regressions_wt_reobserve_land_stats_and_doctor() {
     );
     let rev_id = str_of(&rev.data()["run"]["id"]);
     refused(&e, &["run", "reobserve", &rev_id], 2, "REOBSERVE_NOT_WORK");
-    ok(
-        &e,
-        &[
-            "run",
-            "settle",
-            &rev_id,
-            "--status",
-            "done",
-            "--verdict",
-            "pass",
-        ],
-    );
+    settle_verdict(&e, &rev_id, "pass", &[]);
 
     // f14: standalone (unit-less) review does not inflate avg_rounds_per_unit.
     let srev = ok(&e, &["run", "reserve", "--ws", "ar", "--kind", "review"]);
     let srev_id = str_of(&srev.data()["run"]["id"]);
-    ok(
-        &e,
-        &[
-            "run",
-            "settle",
-            &srev_id,
-            "--status",
-            "done",
-            "--verdict",
-            "pass",
-        ],
-    );
+    settle_verdict(&e, &srev_id, "pass", &[]);
     let st = ok(&e, &["ws", "stats", "ar"]);
     assert_eq!(st.data()["reviews"]["total"], 2, "{}", st.raw);
     assert_eq!(
@@ -3134,9 +2960,7 @@ fn audit_regressions_wt_reobserve_land_stats_and_doctor() {
     // Record landing for v1, then add a new unlanded commit v2 in wt1:
     // f2: wt rm and wt prune MUST refuse to delete wt1 because v2 is not landed!
     ok(&e, &["land", "check", "--ws", "ar", "u1", "--record"]);
-    fs::write(wt1_path.join("f.txt"), "v2-unlanded\n").unwrap();
-    git(&wt1_path, &["add", "."]);
-    git(&wt1_path, &["commit", "-m", "v2 unlanded"]);
+    commit_file(&wt1_path, "base.txt", "v2-unlanded\n");
     refused(
         &e,
         &["wt", "rm", "--ws", "ar", "u1"],

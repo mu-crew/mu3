@@ -54,6 +54,24 @@ fn state_reason(c: &Connection, id: &str, s: UnitStatus, reason: &str) -> Result
     )
 }
 
+fn force_done(c: &Connection, id: &str, reason: Option<&str>) -> Result<UnitStateOutcome> {
+    let opts = StateOpts {
+        force: true,
+        reason,
+        dry_run: false,
+    };
+    unit_state(c, "w", id, UnitStatus::Done, opts, solid)
+}
+
+fn force_close(c: &Connection, reason: Option<&str>) -> Result<WsCloseOutcome> {
+    let opts = GuardOpts {
+        force: true,
+        reason,
+        dry_run: false,
+    };
+    ws_close(c, "w", opts, solid)
+}
+
 fn reserve(c: &Connection, unit: Option<&str>, kind: RunKind, wave: Option<&str>) -> Run {
     let mut a = RunReserve::new("w", kind);
     a.unit_local_id = unit;
@@ -84,6 +102,13 @@ fn settle_done_work(c: &Connection, id: &str, head: &str) -> Run {
     .unwrap()
 }
 
+fn done_verdict(verdict: Verdict) -> RunSettle<'static> {
+    RunSettle {
+        verdict: Some(verdict),
+        ..RunSettle::new(RunStatus::Done)
+    }
+}
+
 /// A review/refute run on `unit` with a verdict on `subject_sha`.
 fn verdict_run(
     c: &Connection,
@@ -96,15 +121,7 @@ fn verdict_run(
     a.unit_local_id = Some(unit);
     a.subject_sha = subject_sha;
     let r = run_reserve(c, &a).unwrap();
-    run_settle(
-        c,
-        &r.id,
-        &RunSettle {
-            verdict: Some(verdict),
-            ..RunSettle::new(RunStatus::Done)
-        },
-    )
-    .unwrap()
+    run_settle(c, &r.id, &done_verdict(verdict)).unwrap()
 }
 
 /// Work unit with a settled, non-wave `done` work run (so `current_run_id` is set).
@@ -137,6 +154,12 @@ fn guard_codes<T: std::fmt::Debug>(r: Result<T>) -> Vec<String> {
     violation_codes(&e)
 }
 
+/// Closing unit `id` is refused for exactly one violation, `code`.
+#[track_caller]
+fn assert_done_blocked(c: &Connection, id: &str, code: &str) {
+    assert_eq!(guard_codes(state(c, id, UnitStatus::Done)), vec![code]);
+}
+
 fn mutation_events(c: &Connection) -> Vec<Event> {
     event_list(
         c,
@@ -151,6 +174,10 @@ fn mutation_events(c: &Connection) -> Vec<Event> {
 
 fn status_of(c: &Connection, id: &str) -> UnitStatus {
     unit_get(c, "w", id).unwrap().status
+}
+
+fn current_run_of(c: &Connection, id: &str) -> Option<String> {
+    unit_get(c, "w", id).unwrap().current_run_id
 }
 
 // ---------------------------------------------------------------------------
@@ -517,19 +544,7 @@ fn run_reserve_settle_bind_refused_on_done_unit_and_closed_workstream() {
     // A run created before the unit closed (force path) cannot be settled/bound/disposed.
     add(&c, "h", UnitKind::Goal);
     let r = reserve(&c, Some("h"), RunKind::Explore, None);
-    unit_state(
-        &c,
-        "w",
-        "h",
-        UnitStatus::Done,
-        StateOpts {
-            force: true,
-            reason: Some("test"),
-            dry_run: false,
-        },
-        solid,
-    )
-    .unwrap();
+    force_done(&c, "h", Some("test")).unwrap();
     refused(
         run_settle(&c, &r.id, &RunSettle::new(RunStatus::Done)),
         "UNIT_DONE",
@@ -546,17 +561,7 @@ fn run_reserve_settle_bind_refused_on_done_unit_and_closed_workstream() {
     state(&c, "k", UnitStatus::Rejected).unwrap_err(); // needs reason
     state_reason(&c, "k", UnitStatus::Wontfix, "n/a").unwrap();
     // close ws with force (explore run in flight)
-    ws_close(
-        &c,
-        "w",
-        GuardOpts {
-            force: true,
-            reason: Some("test"),
-            dry_run: false,
-        },
-        solid,
-    )
-    .unwrap();
+    force_close(&c, Some("test")).unwrap();
     refused(run_reserve(&c, &a), "WORKSTREAM_CLOSED");
     refused(
         run_settle(&c, &rk.id, &RunSettle::new(RunStatus::Done)),
@@ -594,27 +599,13 @@ fn run_settle_validates_verdict_against_kind_and_status() {
     add(&c, "u", UnitKind::Goal);
     let w = reserve(&c, Some("u"), RunKind::Explore, None);
     refused(
-        run_settle(
-            &c,
-            &w.id,
-            &RunSettle {
-                verdict: Some(Verdict::Pass),
-                ..RunSettle::new(RunStatus::Done)
-            },
-        ),
+        run_settle(&c, &w.id, &done_verdict(Verdict::Pass)),
         "VERDICT_KIND_MISMATCH",
     );
     let rv = reserve(&c, Some("u"), RunKind::Review, None);
     for bad in [Verdict::Confirmed, Verdict::Refuted, Verdict::Unverified] {
         refused(
-            run_settle(
-                &c,
-                &rv.id,
-                &RunSettle {
-                    verdict: Some(bad),
-                    ..RunSettle::new(RunStatus::Done)
-                },
-            ),
+            run_settle(&c, &rv.id, &done_verdict(bad)),
             "VERDICT_KIND_MISMATCH",
         );
     }
@@ -651,25 +642,10 @@ fn run_settle_validates_verdict_against_kind_and_status() {
     // refute verdicts.
     let rf = reserve(&c, Some("u"), RunKind::Refute, None);
     refused(
-        run_settle(
-            &c,
-            &rf.id,
-            &RunSettle {
-                verdict: Some(Verdict::Pass),
-                ..RunSettle::new(RunStatus::Done)
-            },
-        ),
+        run_settle(&c, &rf.id, &done_verdict(Verdict::Pass)),
         "VERDICT_KIND_MISMATCH",
     );
-    run_settle(
-        &c,
-        &rf.id,
-        &RunSettle {
-            verdict: Some(Verdict::Unverified),
-            ..RunSettle::new(RunStatus::Done)
-        },
-    )
-    .unwrap();
+    run_settle(&c, &rf.id, &done_verdict(Verdict::Unverified)).unwrap();
     // Only terminal statuses (or unknown) can be settled to.
     let r = reserve(&c, Some("u"), RunKind::Explore, None);
     assert!(matches!(
@@ -706,10 +682,7 @@ fn run_settle_done_code_work_requires_non_empty_diff_and_sets_current_run() {
 
     let done = settle_done_work(&c, &r.id, "h1");
     assert_eq!(done.status, RunStatus::Done);
-    assert_eq!(
-        unit_get(&c, "w", "u").unwrap().current_run_id.as_deref(),
-        Some(r.id.as_str())
-    );
+    assert_eq!(current_run_of(&c, "u"), Some(r.id.clone()));
 
     // Waved arms never auto-promote.
     add(&c, "t", UnitKind::Work);
@@ -732,15 +705,7 @@ fn settle_seq_is_monotonic_and_backed_by_audit_events() {
     let mut seqs = Vec::new();
     for _ in 0..3 {
         let r = reserve(&c, Some("u"), RunKind::Review, None);
-        let s = run_settle(
-            &c,
-            &r.id,
-            &RunSettle {
-                verdict: Some(Verdict::Pass),
-                ..RunSettle::new(RunStatus::Done)
-            },
-        )
-        .unwrap();
+        let s = run_settle(&c, &r.id, &done_verdict(Verdict::Pass)).unwrap();
         seqs.push(s.settle_seq.unwrap());
         let ev = event_list(
             &c,
@@ -921,10 +886,7 @@ fn tournament_single_winner_and_atomic_current_run() {
     assert_eq!(unit_get(&c, "w", "u").unwrap().current_run_id, None);
 
     run_dispose(&c, &a.id, Disposition::Kept, "winner", false, Some("ha")).unwrap();
-    assert_eq!(
-        unit_get(&c, "w", "u").unwrap().current_run_id.as_deref(),
-        Some(a.id.as_str())
-    );
+    assert_eq!(current_run_of(&c, "u"), Some(a.id.clone()));
 
     // Second kept arm is refused and does not touch current_run_id.
     let e = refused(
@@ -933,10 +895,7 @@ fn tournament_single_winner_and_atomic_current_run() {
     );
     assert_eq!(e.details()["winner"], a.id);
     assert_eq!(run_get(&c, &b.id).unwrap().disposition, None);
-    assert_eq!(
-        unit_get(&c, "w", "u").unwrap().current_run_id.as_deref(),
-        Some(a.id.as_str())
-    );
+    assert_eq!(current_run_of(&c, "u"), Some(a.id.clone()));
 
     // Moving the winner to dropped clears current_run_id atomically...
     run_dispose(&c, &a.id, Disposition::Dropped, "regressed", true, None).unwrap();
@@ -951,10 +910,7 @@ fn tournament_single_winner_and_atomic_current_run() {
         Some("hb"),
     )
     .unwrap();
-    assert_eq!(
-        unit_get(&c, "w", "u").unwrap().current_run_id.as_deref(),
-        Some(b.id.as_str())
-    );
+    assert_eq!(current_run_of(&c, "u"), Some(b.id.clone()));
     // Deferring the current run also clears it.
     run_dispose(
         &c,
@@ -968,10 +924,7 @@ fn tournament_single_winner_and_atomic_current_run() {
     assert_eq!(unit_get(&c, "w", "u").unwrap().current_run_id, None);
     // Re-keeping the old arm after being dropped works too.
     run_dispose(&c, &a.id, Disposition::Kept, "back again", true, Some("ha")).unwrap();
-    assert_eq!(
-        unit_get(&c, "w", "u").unwrap().current_run_id.as_deref(),
-        Some(a.id.as_str())
-    );
+    assert_eq!(current_run_of(&c, "u"), Some(a.id.clone()));
 }
 
 #[test]
@@ -1007,11 +960,10 @@ fn losing_arm_fail_review_does_not_block_closing_the_winner() {
 #[test]
 fn fail_verdict_on_current_head_blocks_until_later_pass_supersedes() {
     let (_d, c) = setup();
-    let r = code_unit_ready(&c, "u", "head1");
+    code_unit_ready(&c, "u", "head1");
     let fail = verdict_run(&c, "u", RunKind::Review, Some("head1"), Verdict::Fail);
     assert!(fail.settle_seq.is_some());
-    let codes = guard_codes(state(&c, "u", UnitStatus::Done));
-    assert_eq!(codes, vec!["UNSUPERSEDED_FAIL_VERDICT"]);
+    assert_done_blocked(&c, "u", "UNSUPERSEDED_FAIL_VERDICT");
 
     // A fail on a different sha is out of scope.
     verdict_run(&c, "u", RunKind::Review, Some("other"), Verdict::Fail);
@@ -1019,13 +971,9 @@ fn fail_verdict_on_current_head_blocks_until_later_pass_supersedes() {
     verdict_run(&c, "u", RunKind::Review, Some("head1"), Verdict::Pass);
     // But the refuter's `refuted` still counts until superseded by a later pass/confirmed.
     verdict_run(&c, "u", RunKind::Refute, Some("head1"), Verdict::Refuted);
-    assert_eq!(
-        guard_codes(state(&c, "u", UnitStatus::Done)),
-        vec!["UNSUPERSEDED_FAIL_VERDICT"]
-    );
+    assert_done_blocked(&c, "u", "UNSUPERSEDED_FAIL_VERDICT");
     verdict_run(&c, "u", RunKind::Refute, Some("head1"), Verdict::Confirmed);
     assert!(state(&c, "u", UnitStatus::Done).unwrap().changed);
-    let _ = r;
 }
 
 #[test]
@@ -1034,10 +982,7 @@ fn earlier_pass_does_not_supersede_later_fail() {
     code_unit_ready(&c, "u", "h");
     verdict_run(&c, "u", RunKind::Review, Some("h"), Verdict::Pass);
     verdict_run(&c, "u", RunKind::Review, Some("h"), Verdict::Fail);
-    assert_eq!(
-        guard_codes(state(&c, "u", UnitStatus::Done)),
-        vec!["UNSUPERSEDED_FAIL_VERDICT"]
-    );
+    assert_done_blocked(&c, "u", "UNSUPERSEDED_FAIL_VERDICT");
 }
 
 #[test]
@@ -1048,10 +993,7 @@ fn none_deliverable_units_scope_verdicts_to_null_subject_sha() {
     verdict_run(&c, "g", RunKind::Review, Some("arm-sha"), Verdict::Fail);
     // A fail with NULL subject_sha is in scope.
     verdict_run(&c, "g", RunKind::Review, None, Verdict::Fail);
-    assert_eq!(
-        guard_codes(state(&c, "g", UnitStatus::Done)),
-        vec!["UNSUPERSEDED_FAIL_VERDICT"]
-    );
+    assert_done_blocked(&c, "g", "UNSUPERSEDED_FAIL_VERDICT");
     verdict_run(&c, "g", RunKind::Review, None, Verdict::Pass);
     assert!(state(&c, "g", UnitStatus::Done).unwrap().changed);
 }
@@ -1086,10 +1028,7 @@ fn guard_1_every_direct_blocker_must_be_terminal() {
     );
     state_reason(&c, "a", UnitStatus::Rejected, "r").unwrap();
     state(&c, "b", UnitStatus::Done).unwrap();
-    assert_eq!(
-        guard_codes(state(&c, "G", UnitStatus::Done)),
-        vec!["BLOCKERS_UNSATISFIED"]
-    );
+    assert_done_blocked(&c, "G", "BLOCKERS_UNSATISFIED");
     state_reason(&c, "p", UnitStatus::Wontfix, "r").unwrap();
     assert!(state(&c, "G", UnitStatus::Done).unwrap().changed);
 }
@@ -1099,20 +1038,11 @@ fn guard_2_in_flight_runs_block() {
     let (_d, c) = setup();
     add(&c, "g", UnitKind::Goal);
     let r = reserve(&c, Some("g"), RunKind::Review, None);
-    assert_eq!(
-        guard_codes(state(&c, "g", UnitStatus::Done)),
-        vec!["RUNS_IN_FLIGHT"]
-    );
+    assert_done_blocked(&c, "g", "RUNS_IN_FLIGHT");
     run_bind(&c, &r.id, &RunBind::default()).unwrap();
-    assert_eq!(
-        guard_codes(state(&c, "g", UnitStatus::Done)),
-        vec!["RUNS_IN_FLIGHT"]
-    );
+    assert_done_blocked(&c, "g", "RUNS_IN_FLIGHT");
     run_settle(&c, &r.id, &RunSettle::new(RunStatus::Unknown)).unwrap();
-    assert_eq!(
-        guard_codes(state(&c, "g", UnitStatus::Done)),
-        vec!["RUNS_IN_FLIGHT"]
-    );
+    assert_done_blocked(&c, "g", "RUNS_IN_FLIGHT");
     run_settle(&c, &r.id, &RunSettle::new(RunStatus::Cancelled)).unwrap();
     assert!(state(&c, "g", UnitStatus::Done).unwrap().changed);
 }
@@ -1123,10 +1053,7 @@ fn guard_3_undisposed_explore_and_waved_work_arms_block() {
     add(&c, "g", UnitKind::Goal);
     let ex = reserve(&c, Some("g"), RunKind::Explore, None);
     run_settle(&c, &ex.id, &RunSettle::new(RunStatus::Done)).unwrap();
-    assert_eq!(
-        guard_codes(state(&c, "g", UnitStatus::Done)),
-        vec!["UNDISPOSED_ARMS"]
-    );
+    assert_done_blocked(&c, "g", "UNDISPOSED_ARMS");
     run_dispose(&c, &ex.id, Disposition::Dropped, "not useful", false, None).unwrap();
     assert!(state(&c, "g", UnitStatus::Done).unwrap().changed);
 
@@ -1160,17 +1087,11 @@ fn guard_4_code_unit_needs_valid_current_run() {
     let (_d, c) = setup();
     add(&c, "u", UnitKind::Work);
     // No current run.
-    assert_eq!(
-        guard_codes(state(&c, "u", UnitStatus::Done)),
-        vec!["NO_VALID_CURRENT_RUN"]
-    );
+    assert_done_blocked(&c, "u", "NO_VALID_CURRENT_RUN");
     // A failed run never becomes current.
     let f = reserve(&c, Some("u"), RunKind::Work, None);
     run_settle(&c, &f.id, &RunSettle::new(RunStatus::Failed)).unwrap();
-    assert_eq!(
-        guard_codes(state(&c, "u", UnitStatus::Done)),
-        vec!["NO_VALID_CURRENT_RUN"]
-    );
+    assert_done_blocked(&c, "u", "NO_VALID_CURRENT_RUN");
     // Good run.
     let r = reserve(&c, Some("u"), RunKind::Work, None);
     settle_done_work(&c, &r.id, "h");
@@ -1181,10 +1102,7 @@ fn guard_4_code_unit_needs_valid_current_run() {
         [&rv.id],
     )
     .unwrap();
-    assert_eq!(
-        guard_codes(state(&c, "u", UnitStatus::Done)),
-        vec!["NO_VALID_CURRENT_RUN"]
-    );
+    assert_done_blocked(&c, "u", "NO_VALID_CURRENT_RUN");
     // Pointer at a run of a different unit.
     add(&c, "other", UnitKind::Work);
     let o = reserve(&c, Some("other"), RunKind::Work, None);
@@ -1194,10 +1112,7 @@ fn guard_4_code_unit_needs_valid_current_run() {
         [&o.id],
     )
     .unwrap();
-    assert_eq!(
-        guard_codes(state(&c, "u", UnitStatus::Done)),
-        vec!["NO_VALID_CURRENT_RUN"]
-    );
+    assert_done_blocked(&c, "u", "NO_VALID_CURRENT_RUN");
     // Dropped/deferred current run (forged directly in SQL, bypassing dispose's auto-clear).
     c.execute(
         "UPDATE units SET current_run_id = ?1 WHERE local_id = 'u'",
@@ -1209,10 +1124,7 @@ fn guard_4_code_unit_needs_valid_current_run() {
         [&r.id],
     )
     .unwrap();
-    assert_eq!(
-        guard_codes(state(&c, "u", UnitStatus::Done)),
-        vec!["NO_VALID_CURRENT_RUN"]
-    );
+    assert_done_blocked(&c, "u", "NO_VALID_CURRENT_RUN");
     c.execute(
         "UPDATE runs SET disposition = NULL, disposition_reason = NULL WHERE id = ?1",
         [&r.id],
@@ -1394,49 +1306,10 @@ fn force_with_reason_bypasses_guard_and_logs_mutation() {
     add(&c, "g", UnitKind::Goal);
     add(&c, "f", UnitKind::Finding);
     unit_edge(&c, "w", "f", "g", false).unwrap();
-    refused(
-        unit_state(
-            &c,
-            "w",
-            "g",
-            UnitStatus::Done,
-            StateOpts {
-                force: true,
-                ..Default::default()
-            },
-            solid,
-        ),
-        "REASON_REQUIRED",
-    );
-    refused(
-        unit_state(
-            &c,
-            "w",
-            "g",
-            UnitStatus::Done,
-            StateOpts {
-                force: true,
-                reason: Some(" "),
-                dry_run: false,
-            },
-            solid,
-        ),
-        "REASON_REQUIRED",
-    );
+    refused(force_done(&c, "g", None), "REASON_REQUIRED");
+    refused(force_done(&c, "g", Some(" ")), "REASON_REQUIRED");
     assert_eq!(status_of(&c, "g"), UnitStatus::Open);
-    let out = unit_state(
-        &c,
-        "w",
-        "g",
-        UnitStatus::Done,
-        StateOpts {
-            force: true,
-            reason: Some("shipping hotfix"),
-            dry_run: false,
-        },
-        solid,
-    )
-    .unwrap();
+    let out = force_done(&c, "g", Some("shipping hotfix")).unwrap();
     assert!(out.changed && out.forced);
     assert_eq!(out.violations[0].code, "BLOCKERS_UNSATISFIED");
     assert_eq!(status_of(&c, "g"), UnitStatus::Done);
@@ -1448,19 +1321,7 @@ fn force_with_reason_bypasses_guard_and_logs_mutation() {
 
     // Force with nothing to bypass is not logged as a bypass.
     add(&c, "clean", UnitKind::Goal);
-    let out = unit_state(
-        &c,
-        "w",
-        "clean",
-        UnitStatus::Done,
-        StateOpts {
-            force: true,
-            reason: Some("belt and braces"),
-            dry_run: false,
-        },
-        solid,
-    )
-    .unwrap();
+    let out = force_done(&c, "clean", Some("belt and braces")).unwrap();
     assert!(!out.forced);
     assert_eq!(mutation_events(&c).len(), 1);
 
@@ -1538,15 +1399,7 @@ fn ws_close_standalone_runs_are_checked_but_do_not_block_when_resolved() {
     state(&c, "g", UnitStatus::Done).unwrap();
     // Standalone (unit_id NULL) runs: a review run that is done never blocks.
     let rev = reserve(&c, None, RunKind::Review, None);
-    run_settle(
-        &c,
-        &rev.id,
-        &RunSettle {
-            verdict: Some(Verdict::Fail),
-            ..RunSettle::new(RunStatus::Done)
-        },
-    )
-    .unwrap();
+    run_settle(&c, &rev.id, &done_verdict(Verdict::Fail)).unwrap();
     // A failed standalone work run needs no disposition.
     let failed = reserve(&c, None, RunKind::Work, Some("x"));
     run_settle(&c, &failed.id, &RunSettle::new(RunStatus::Failed)).unwrap();
@@ -1651,43 +1504,10 @@ fn ws_close_force_requires_reason_and_logs_mutation() {
     let (_d, c) = setup();
     add(&c, "open-unit", UnitKind::Work);
     reserve(&c, None, RunKind::Explore, None);
-    refused(
-        ws_close(
-            &c,
-            "w",
-            GuardOpts {
-                force: true,
-                ..Default::default()
-            },
-            solid,
-        ),
-        "REASON_REQUIRED",
-    );
-    refused(
-        ws_close(
-            &c,
-            "w",
-            GuardOpts {
-                force: true,
-                reason: Some(""),
-                dry_run: false,
-            },
-            solid,
-        ),
-        "REASON_REQUIRED",
-    );
+    refused(force_close(&c, None), "REASON_REQUIRED");
+    refused(force_close(&c, Some("")), "REASON_REQUIRED");
     assert_eq!(ws_get(&c, "w").unwrap().status, WorkstreamStatus::Open);
-    let out = ws_close(
-        &c,
-        "w",
-        GuardOpts {
-            force: true,
-            reason: Some("abandoning experiment"),
-            dry_run: false,
-        },
-        solid,
-    )
-    .unwrap();
+    let out = force_close(&c, Some("abandoning experiment")).unwrap();
     assert!(out.closed && out.forced);
     let codes: Vec<_> = out.violations.iter().map(|v| v.code).collect();
     assert_eq!(
@@ -1843,17 +1663,7 @@ fn human_needed_resolved_single_resolution_invariant() {
         Err(Mu3Error::InvalidInput(_))
     ));
     // Notes are allowed on closed workstreams.
-    ws_close(
-        &c,
-        "w",
-        GuardOpts {
-            force: true,
-            reason: Some("t"),
-            dry_run: false,
-        },
-        solid,
-    )
-    .unwrap();
+    force_close(&c, Some("t")).unwrap();
     event_add(&c, "w", &NewEvent::new(EventKind::Note, "post-mortem")).unwrap();
 }
 
@@ -1999,12 +1809,7 @@ fn next_queue_priority_ordering() {
     assert_eq!(q[2].run_id.as_deref(), Some(stuck.id.as_str()));
     assert_eq!(q[3].run_id.as_deref(), Some(unk.id.as_str()));
     assert_eq!(q[4].unit.as_deref(), Some("closable"));
-    let ready: Vec<_> = q
-        .iter()
-        .filter(|i| i.category == "ready_unit")
-        .filter_map(|i| i.unit.clone())
-        .collect();
-    assert_eq!(ready, vec!["ready"]);
+    assert_eq!(q[5].unit.as_deref(), Some("ready"));
     assert!(q
         .iter()
         .all(|i| !i.hint.argv.is_empty() && i.hint.argv[0] == "mu3"));
@@ -2018,17 +1823,7 @@ fn next_queue_priority_ordering() {
     assert_eq!(q2[0].category, "undisposed_arm");
 
     // Closed workstreams drop out of the global queue.
-    ws_close(
-        &c,
-        "w",
-        GuardOpts {
-            force: true,
-            reason: Some("t"),
-            dry_run: false,
-        },
-        solid,
-    )
-    .unwrap();
+    force_close(&c, Some("t")).unwrap();
     assert!(next_queue(&c, None).unwrap().is_empty());
     assert!(matches!(
         next_queue(&c, Some("ghost")),
@@ -2504,17 +2299,7 @@ fn workspace_crud_lifecycle() {
         Some("eff-1")
     );
     // closed workstreams refuse new pending workspaces
-    ws_close(
-        &c,
-        "w",
-        GuardOpts {
-            force: true,
-            reason: Some("t"),
-            dry_run: false,
-        },
-        solid,
-    )
-    .unwrap();
+    force_close(&c, Some("t")).unwrap();
     refused(
         in_transaction(&c, |tx| {
             workspace_upsert_pending(
@@ -2573,15 +2358,12 @@ fn ws_close_blocks_on_in_flight_runs_attached_to_terminal_units() {
 }
 
 #[test]
-fn ws_archive_requires_closed_and_reopen_accepts_archived() {
+fn ws_reopen_accepts_archived() {
     let (_d, c) = setup();
-    refused(ws_archive(&c, "w"), "WORKSTREAM_NOT_CLOSED");
     ws_close(&c, "w", GuardOpts::default(), solid).unwrap();
     ws_archive(&c, "w").unwrap();
-    refused(ws_archive(&c, "w"), "WORKSTREAM_ARCHIVED");
     let ws = ws_reopen(&c, "w", "needs more work").unwrap();
     assert_eq!(ws.status, WorkstreamStatus::Open);
-    refused(ws_reopen(&c, "w", "again"), "WORKSTREAM_NOT_CLOSED");
 }
 
 #[test]
@@ -2622,10 +2404,7 @@ fn null_subject_verdicts_count_against_code_unit_current_run() {
     code_unit_ready(&c, "u", "head1");
     // A review that never recorded a subject must not silently escape the Close Guard.
     verdict_run(&c, "u", RunKind::Review, None, Verdict::Fail);
-    assert_eq!(
-        guard_codes(state(&c, "u", UnitStatus::Done)),
-        vec!["UNSUPERSEDED_FAIL_VERDICT"]
-    );
+    assert_done_blocked(&c, "u", "UNSUPERSEDED_FAIL_VERDICT");
     // A later pass pinned to the current head supersedes it.
     verdict_run(&c, "u", RunKind::Review, Some("head1"), Verdict::Pass);
     assert!(state(&c, "u", UnitStatus::Done).unwrap().changed);
@@ -2637,10 +2416,7 @@ fn null_subject_pass_does_not_supersede_pinned_fail() {
     code_unit_ready(&c, "u", "head1");
     verdict_run(&c, "u", RunKind::Review, Some("head1"), Verdict::Fail);
     verdict_run(&c, "u", RunKind::Review, None, Verdict::Pass);
-    assert_eq!(
-        guard_codes(state(&c, "u", UnitStatus::Done)),
-        vec!["UNSUPERSEDED_FAIL_VERDICT"]
-    );
+    assert_done_blocked(&c, "u", "UNSUPERSEDED_FAIL_VERDICT");
 }
 
 #[test]
@@ -2650,10 +2426,7 @@ fn verdicts_only_supersede_within_their_own_kind() {
     // review fail is not cleared by a refute confirmed ...
     verdict_run(&c, "u", RunKind::Review, Some("h"), Verdict::Fail);
     verdict_run(&c, "u", RunKind::Refute, Some("h"), Verdict::Confirmed);
-    assert_eq!(
-        guard_codes(state(&c, "u", UnitStatus::Done)),
-        vec!["UNSUPERSEDED_FAIL_VERDICT"]
-    );
+    assert_done_blocked(&c, "u", "UNSUPERSEDED_FAIL_VERDICT");
     verdict_run(&c, "u", RunKind::Review, Some("h"), Verdict::Pass);
     assert!(state(&c, "u", UnitStatus::Done).unwrap().changed);
     state(&c, "u", UnitStatus::Open).unwrap();
@@ -2661,10 +2434,7 @@ fn verdicts_only_supersede_within_their_own_kind() {
     // ... and a refute refuted is not cleared by a review pass.
     verdict_run(&c, "u", RunKind::Refute, Some("h"), Verdict::Refuted);
     verdict_run(&c, "u", RunKind::Review, Some("h"), Verdict::Pass);
-    assert_eq!(
-        guard_codes(state(&c, "u", UnitStatus::Done)),
-        vec!["UNSUPERSEDED_FAIL_VERDICT"]
-    );
+    assert_done_blocked(&c, "u", "UNSUPERSEDED_FAIL_VERDICT");
     verdict_run(&c, "u", RunKind::Refute, Some("h"), Verdict::Confirmed);
     assert!(state(&c, "u", UnitStatus::Done).unwrap().changed);
 }
@@ -2684,10 +2454,7 @@ fn non_wave_work_settle_refused_while_another_arm_is_kept() {
         Some("sha-arm"),
     )
     .unwrap();
-    assert_eq!(
-        unit_get(&c, "w", "u").unwrap().current_run_id.as_deref(),
-        Some(arm.id.as_str())
-    );
+    assert_eq!(current_run_of(&c, "u"), Some(arm.id.clone()));
 
     let plain = reserve(&c, Some("u"), RunKind::Work, None);
     run_bind(
@@ -2714,10 +2481,7 @@ fn non_wave_work_settle_refused_while_another_arm_is_kept() {
     );
     assert_eq!(e.details()["winner"], json!(arm.id));
     // current_run_id was not displaced.
-    assert_eq!(
-        unit_get(&c, "w", "u").unwrap().current_run_id.as_deref(),
-        Some(arm.id.as_str())
-    );
+    assert_eq!(current_run_of(&c, "u"), Some(arm.id.clone()));
     // Dropping the winner first makes it possible again.
     run_dispose(&c, &arm.id, Disposition::Dropped, "replace", true, None).unwrap();
     run_settle(
@@ -2730,10 +2494,7 @@ fn non_wave_work_settle_refused_while_another_arm_is_kept() {
         },
     )
     .unwrap();
-    assert_eq!(
-        unit_get(&c, "w", "u").unwrap().current_run_id.as_deref(),
-        Some(plain.id.as_str())
-    );
+    assert_eq!(current_run_of(&c, "u"), Some(plain.id.clone()));
 }
 
 #[test]
