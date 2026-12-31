@@ -308,32 +308,43 @@ pub(crate) fn wt_rm(ctx: &Ctx, a: &WtRmArgs) -> Result<Out> {
 }
 
 /// Recorded worktree paths that now resolve to another path, e.g. because a parent directory was
-/// moved and symlinked, as `(resolved, recorded)`. New runs always record the resolved path.
-fn moved_worktrees(conn: &Connection) -> Result<Vec<(PathBuf, String)>> {
-    Ok(ops::recorded_worktrees(conn)?
-        .into_iter()
-        .filter_map(|p| {
-            let canon = std::fs::canonicalize(abs_path(Path::new(&p)).ok()?).ok()?;
-            (canon != Path::new(&p)).then_some((canon, p))
-        })
-        .collect())
+/// moved and symlinked, grouped by canonical path so lookups per checkout root are O(log N + k).
+fn moved_worktrees(conn: &Connection) -> Result<BTreeMap<PathBuf, Vec<String>>> {
+    let mut moved: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for p in ops::recorded_worktrees(conn)? {
+        let Some(abs) = abs_path(Path::new(&p)).ok() else {
+            continue;
+        };
+        let Some(canon) = std::fs::canonicalize(abs).ok() else {
+            continue;
+        };
+        if canon != Path::new(&p) {
+            moved.entry(canon).or_default().push(p);
+        }
+    }
+    Ok(moved)
 }
 
 /// Every spelling under which runs may have recorded the checkout at `root` or a directory in it.
-fn recorded_spellings(root: &Path, moved: &[(PathBuf, String)]) -> Vec<String> {
-    let inside = moved.iter().filter(|(canon, _)| canon.starts_with(root));
-    std::iter::once(path_string(root))
-        .chain(inside.map(|(_, recorded)| recorded.clone()))
-        .collect()
+fn recorded_spellings(root: &Path, moved: &BTreeMap<PathBuf, Vec<String>>) -> Vec<String> {
+    let mut spellings = vec![path_string(root)];
+    for (canon, recorded) in moved.range(root.to_path_buf()..) {
+        if !canon.starts_with(root) {
+            break;
+        }
+        spellings.extend(recorded.iter().cloned());
+    }
+    spellings
 }
 
 /// The in-flight runs, of any workstream, that use one of `spellings`.
 fn in_flight_runs(conn: &Connection, spellings: &[String]) -> Result<Vec<String>> {
     let mut runs = Vec::new();
+    let mut seen = HashSet::new();
     for path in spellings {
         for run in ops::in_flight_runs_within(conn, path)? {
             // Spellings can overlap, e.g. a moved checkout and a directory in it.
-            if !runs.contains(&run) {
+            if seen.insert(run.clone()) {
                 runs.push(run);
             }
         }

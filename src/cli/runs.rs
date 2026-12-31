@@ -415,6 +415,13 @@ pub(crate) fn fetch_head(
     // Even a failed call may have moved the target.
     let target_after = git::resolve_ref(&repo, &ws.target_ref)?;
     if target_before != target_after {
+        // Best-effort drop the collection ref so even if recording the rejection fails,
+        // a waiting `run settle` cannot trust `refs/mu3/<run_id>` as verified proof.
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["update-ref", "-d", &target])
+            .output();
         // Remember a move that made `head` look landed. Any other move cannot vouch for it, and may
         // be someone else's concurrent update of the target.
         let recorded = if contains(&repo, target_after.as_deref(), head)
@@ -617,6 +624,13 @@ pub(crate) fn run_settle(ctx: &Ctx, a: &RunSettleArgs) -> Result<Out> {
         }
     }
 
+    // Serialize settlement with any in-flight `run fetch` for this run (including non-`done` settles).
+    let _fetch_lock: Option<File> = if run.host_id.is_some() || run.workspace_id.is_some() {
+        Some(lock_fetch(ctx, &run)?)
+    } else {
+        None
+    };
+
     // 1. Observe head_sha (never accepted from flags).
     let mut observed: Option<Observed> = None;
     let mut observe_error: Option<Mu3Error> = None;
@@ -635,23 +649,18 @@ pub(crate) fn run_settle(ctx: &Ctx, a: &RunSettleArgs) -> Result<Out> {
     // 2. Non-empty diff (only meaningful for `done` work runs).
     let mut has_diff: Option<bool> = None;
     let mut diff_err: Option<String> = None;
-    // Held until the run is settled, so no fetch of this run can move the target in between.
-    let mut _fetch_lock: Option<File> = None;
     if must_observe {
         if let (Some(b), Some(h)) = (base.as_deref(), head.as_deref()) {
             let diff_repo = match &observed {
                 Some(o) if o.source == "git" => o.path.clone().map(PathBuf::from),
-                _ => {
-                    _fetch_lock = Some(lock_fetch(ctx, &run)?);
-                    match ensure_head_local(conn, &run, &ws, h) {
-                        Ok(()) => ws.repo.clone().map(PathBuf::from),
-                        Err(e) if is_fetch_rejection(&e) => return Err(e),
-                        Err(e) => {
-                            diff_err = Some(e.to_string());
-                            None
-                        }
+                _ => match ensure_head_local(conn, &run, &ws, h) {
+                    Ok(()) => ws.repo.clone().map(PathBuf::from),
+                    Err(e) if is_fetch_rejection(&e) => return Err(e),
+                    Err(e) => {
+                        diff_err = Some(e.to_string());
+                        None
                     }
-                }
+                },
             };
             if let Some(repo) = diff_repo {
                 match git::has_non_empty_diff(&repo, b, h) {
