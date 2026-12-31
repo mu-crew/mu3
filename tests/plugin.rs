@@ -465,12 +465,17 @@ fn rpc_error_codes_map_to_typed_errors() {
 }
 
 #[test]
-fn typed_helpers_parse_results() {
+fn typed_helpers_parse_results_and_require_explicit_dirty() {
     let e = env();
     let arms = r#"  *'"method":"link.check"'*)
     printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true,"latency_ms":12,"detail":"fine"}}\n' "$id" ;;
   *'"method":"workspace.status"'*)
-    printf '{"jsonrpc":"2.0","id":%s,"result":{"head_sha":"abc123","branch":"b","detached":false,"dirty":true,"untracked_count":2,"observed_at":"2026-01-01T00:00:00.000Z"}}\n' "$id" ;;"#;
+    case "$line" in
+    *'"path":"/missing-dirty"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"head_sha":"abc123","branch":"b","detached":false,"untracked_count":0}}\n' "$id" ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"head_sha":"abc123","branch":"b","detached":false,"dirty":true,"untracked_count":2,"observed_at":"2026-01-01T00:00:00.000Z"}}\n' "$id" ;;
+    esac ;;"#;
     install(&e, arms);
     let lc = link_check(&e.conn, "fake", "h").unwrap();
     assert!(lc.ok);
@@ -479,6 +484,8 @@ fn typed_helpers_parse_results() {
     assert_eq!(ws.head_sha, "abc123");
     assert!(ws.dirty && !ws.detached);
     assert_eq!(ws.untracked_count, 2);
+    let err = workspace_status(&e.conn, "fake", Some("h"), "/missing-dirty").unwrap_err();
+    assert_eq!(err.code(), "PLUGIN_BAD_RESPONSE", "{err}");
 }
 
 #[test]
@@ -637,16 +644,6 @@ fn ancestor_directory_must_be_owned_by_owner_or_root() {
     } else {
         eprintln!("skipping foreign-owner half: needs root to chown");
     }
-}
-
-#[test]
-fn workspace_status_requires_explicit_dirty() {
-    let e = env();
-    let arms = r#"  *'"method":"workspace.status"'*)
-    printf '{"jsonrpc":"2.0","id":%s,"result":{"head_sha":"abc123","branch":"b","detached":false,"untracked_count":0}}\n' "$id" ;;"#;
-    install(&e, arms);
-    let err = workspace_status(&e.conn, "fake", Some("h"), "/w").unwrap_err();
-    assert_eq!(err.code(), "PLUGIN_BAD_RESPONSE", "{err}");
 }
 
 #[test]

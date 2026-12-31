@@ -26,12 +26,37 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
+      # Linux checks the Nix devshell and package. On macOS, setting up Nix took about two thirds of
+      # the job, so it runs the same gate on native Rust.
       - uses: cachix/install-nix-action@v31
+        if: runner.os == 'Linux'
       - uses: DeterminateSystems/magic-nix-cache-action@main
+        if: runner.os == 'Linux'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        if: runner.os == 'macOS'
+        with:
+          toolchain: 1.99.1 # keep equal to rustc in the Nix devshell
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          key: stable-${{ hashFiles('flake.lock') }}
-      - name: Rust gate
+          key: ${{ runner.os == 'macOS' && 'macos-native' || format('stable-{0}', hashFiles('flake.lock')) }}
+      - name: Tool versions (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          rustc -Vv
+          cargo -V
+          git --version
+      - name: Format (macOS)
+        if: runner.os == 'macOS'
+        run: cargo fmt --check
+      - name: Clippy (macOS)
+        if: runner.os == 'macOS'
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test (macOS)
+        if: runner.os == 'macOS'
+        run: cargo test --locked
+      - name: Rust gate (Linux)
+        if: runner.os == 'Linux'
         run: |
           nix develop -c bash -euc '
             cargo fmt --check
