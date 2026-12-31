@@ -27,7 +27,7 @@ pub fn landing_record(conn: &Connection, input: &LandingInput<'_>) -> Result<Lan
 
 /// [`landing_record`] inside the caller's transaction.
 pub(super) fn landing_insert(tx: &Transaction<'_>, input: &LandingInput<'_>) -> Result<Landing> {
-    let run = require_run(tx, input.run_id)?;
+    let run = run_get(tx, input.run_id)?;
     let Some(unit_id) = run.unit_id else {
         return Err(refuse(
             "RUN_NOT_ON_UNIT",

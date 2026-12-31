@@ -15,7 +15,7 @@ use crate::assets::{self, FileState};
 use crate::envelope::NextHint;
 use crate::error::{Mu3Error, Result};
 use crate::git;
-use crate::model::now_utc;
+use crate::model::{now_utc, utc_in_secs};
 use crate::ops::STUCK_RESERVED_SECS;
 use crate::plugin;
 
@@ -59,7 +59,7 @@ impl Report {
     }
 }
 
-/// Run every check. `home` is `$HOME` when known (the `skills` check is skipped without it).
+/// Run every check. `home` is `$HOME` when known (the checks that need it are skipped without it).
 pub fn run(conn: &Connection, deep: bool, home: Option<&Path>) -> Result<Report> {
     let mut rep = Report::default();
     check_git(&mut rep);
@@ -69,9 +69,15 @@ pub fn run(conn: &Connection, deep: bool, home: Option<&Path>) -> Result<Report>
     check_effects(conn, &mut rep)?;
     check_runs(conn, &mut rep)?;
     check_human_needed(conn, &mut rep)?;
-    check_skills(home, &mut rep)?;
-    check_harness_assets(home, &mut rep)?;
-    check_mu_conflicts(home, &mut rep);
+    if let Some(home) = home {
+        check_skills(home, &mut rep)?;
+        check_harness_assets(home, &mut rep)?;
+        check_mu_conflicts(home, &mut rep);
+    } else {
+        for name in ["skills", "harness_assets", "mu_conflicts"] {
+            rep.check(name, true, json!({ "skipped": "$HOME is not set" }));
+        }
+    }
     Ok(rep)
 }
 
@@ -275,9 +281,7 @@ fn check_effects(conn: &Connection, rep: &mut Report) -> Result<()> {
 }
 
 fn check_runs(conn: &Connection, rep: &mut Report) -> Result<()> {
-    let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(STUCK_RESERVED_SECS))
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string();
+    let cutoff = utc_in_secs(-STUCK_RESERVED_SECS);
     let mut stmt = conn.prepare(
         "SELECT id, status FROM runs
          WHERE status = 'unknown' OR (status = 'reserved' AND created_at < ?1)
@@ -339,21 +343,23 @@ fn check_human_needed(conn: &Connection, rep: &mut Report) -> Result<()> {
     Ok(())
 }
 
-fn check_skills(home: Option<&Path>, rep: &mut Report) -> Result<()> {
-    let Some(home) = home else {
-        rep.check("skills", true, json!({ "skipped": "$HOME is not set" }));
-        return Ok(());
-    };
+/// The paths of `files` that do not exist, and of those that differ from this binary.
+fn missing_and_outdated(files: &[assets::Planned]) -> Result<(Vec<String>, Vec<String>)> {
     let mut missing = Vec::new();
     let mut outdated = Vec::new();
-    let files = assets::shared_skill_files(home);
-    for f in &files {
+    for f in files {
         match assets::classify(&f.path, &f.content)? {
             FileState::Current => {}
             FileState::Missing => missing.push(f.path.display().to_string()),
             FileState::Outdated => outdated.push(f.path.display().to_string()),
         }
     }
+    Ok((missing, outdated))
+}
+
+fn check_skills(home: &Path, rep: &mut Report) -> Result<()> {
+    let files = assets::shared_skill_files(home);
+    let (missing, outdated) = missing_and_outdated(&files)?;
     let dir = home.join(assets::SHARED_SKILL_DIR);
     let ok = missing.is_empty() && outdated.is_empty();
     if !ok {
@@ -401,15 +407,7 @@ fn check_skills(home: Option<&Path>, rep: &mut Report) -> Result<()> {
 }
 
 /// Per-harness copies from `mu3 init` for every detected harness config dir.
-fn check_harness_assets(home: Option<&Path>, rep: &mut Report) -> Result<()> {
-    let Some(home) = home else {
-        rep.check(
-            "harness_assets",
-            true,
-            json!({ "skipped": "$HOME is not set" }),
-        );
-        return Ok(());
-    };
+fn check_harness_assets(home: &Path, rep: &mut Report) -> Result<()> {
     let detected = assets::detect_harnesses(home);
     let mut harnesses: Vec<Value> = Vec::new();
     let mut missing_total = 0usize;
@@ -417,15 +415,7 @@ fn check_harness_assets(home: Option<&Path>, rep: &mut Report) -> Result<()> {
     let mut retired_total = 0usize;
     for h in &detected {
         let files = assets::harness_install_files(home, h);
-        let mut missing = Vec::new();
-        let mut outdated = Vec::new();
-        for f in &files {
-            match assets::classify(&f.path, &f.content)? {
-                FileState::Current => {}
-                FileState::Missing => missing.push(f.path.display().to_string()),
-                FileState::Outdated => outdated.push(f.path.display().to_string()),
-            }
-        }
+        let (missing, outdated) = missing_and_outdated(&files)?;
         let retired: Vec<String> = assets::harness_retired_paths(home, h)
             .into_iter()
             .filter(|p| p.symlink_metadata().is_ok())
@@ -528,15 +518,7 @@ fn contains_mu_pkg(text: &str) -> bool {
 /// Non-destructive check for terminal `mu` Stop hooks or Pi extension that can conflict
 /// with `mu3` inside T3 Code (injecting `mu_delegate` or bouncing turns on `mu next`).
 /// Leaves `muzzle`, `museum`, and `murmur` untouched.
-fn check_mu_conflicts(home: Option<&Path>, rep: &mut Report) {
-    let Some(home) = home else {
-        rep.check(
-            "mu_conflicts",
-            true,
-            json!({ "skipped": "$HOME is not set" }),
-        );
-        return;
-    };
+fn check_mu_conflicts(home: &Path, rep: &mut Report) {
     let mut found: Vec<Value> = Vec::new();
     let hook_files = [
         ("claude", ".claude/settings.json"),

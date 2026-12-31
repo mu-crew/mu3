@@ -12,38 +12,20 @@ use mu3::git::{
 use mu3::model::LandingRung;
 use tempfile::TempDir;
 
+mod common {
+    pub mod git;
+}
+use common::git::{git, git_command};
+
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "t")
-        .env("GIT_AUTHOR_EMAIL", "t@example.com")
-        .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@example.com")
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
 
 fn init_repo() -> (TempDir, PathBuf) {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path().join("repo");
     fs::create_dir_all(&dir).unwrap();
     git(&dir, &["init", "-q", "-b", "main"]);
-    git(&dir, &["config", "commit.gpgsign", "false"]);
     (tmp, dir)
 }
 
@@ -71,6 +53,24 @@ fn guard_code(err: Mu3Error) -> &'static str {
 }
 
 const MAIN: &str = "refs/heads/main";
+
+/// Re-run a fixture-building test as a git hook would, with `GIT_*` pointing at another repository.
+#[test]
+fn fixtures_never_touch_the_repo_named_by_inherited_git_variables() {
+    let (_t, other) = init_repo();
+    let c0 = commit_file(&other, "a.txt", &lines("a"), "c0");
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "fast_forward_is_landed"])
+        .env("GIT_DIR", other.join(".git"))
+        .env("GIT_WORK_TREE", &other)
+        .env("GIT_INDEX_FILE", other.join(".git/index"))
+        .output()
+        .unwrap();
+    assert_eq!(head(&other), c0);
+    assert_eq!(git(&other, &["status", "--porcelain"]), "");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("1 passed"), "{stdout}");
+}
 
 // ---------------------------------------------------------------------------
 // rung: landed
@@ -510,12 +510,8 @@ fn graft_file_is_ignored() {
     fs::create_dir_all(d.join(".git/info")).unwrap();
     fs::write(d.join(".git/info/grafts"), format!("{c2}\n")).unwrap();
     // Sanity: plain git (honouring grafts, no hardening) sees the rewritten history.
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(&d)
+    let out = git_command(&d)
         .args(["merge-base", "--is-ancestor", &c0, &c2])
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .output()
         .unwrap();
     assert_eq!(

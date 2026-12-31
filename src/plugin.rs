@@ -29,7 +29,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::error::{Mu3Error, Result};
-use crate::model::{now_utc, sha256_hex, EffectRecord, EffectStatus, HostState, PluginRecord};
+use crate::model::{
+    now_utc, sha256_hex, utc_in_secs, EffectRecord, EffectStatus, HostState, PluginRecord,
+};
 
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -596,23 +598,20 @@ fn spawn_call(
 // Registry access
 // ---------------------------------------------------------------------------
 
-fn map_plugin_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(PluginRecord, String)> {
+fn map_plugin_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PluginRecord> {
     let argv_json: String = row.get(1)?;
     let seams_json: String = row.get(5)?;
     let argv: Vec<String> = serde_json::from_str(&argv_json).unwrap_or_default();
     let seams: Value = serde_json::from_str(&seams_json).unwrap_or(Value::Null);
-    Ok((
-        PluginRecord {
-            name: row.get(0)?,
-            argv,
-            resolved_path: row.get(2)?,
-            digest_sha256: row.get(3)?,
-            protocol_version: row.get(4)?,
-            seams,
-            registered_at: row.get(6)?,
-        },
-        argv_json,
-    ))
+    Ok(PluginRecord {
+        name: row.get(0)?,
+        argv,
+        resolved_path: row.get(2)?,
+        digest_sha256: row.get(3)?,
+        protocol_version: row.get(4)?,
+        seams,
+        registered_at: row.get(6)?,
+    })
 }
 
 const PLUGIN_COLS: &str =
@@ -620,14 +619,13 @@ const PLUGIN_COLS: &str =
 
 /// Look up a registered plugin, returning `None` if absent.
 pub fn find_plugin(conn: &Connection, name: &str) -> Result<Option<PluginRecord>> {
-    let row = conn
+    Ok(conn
         .query_row(
             &format!("SELECT {PLUGIN_COLS} FROM plugins WHERE name = ?1"),
             params![name],
             map_plugin_row,
         )
-        .optional()?;
-    Ok(row.map(|(p, _)| p))
+        .optional()?)
 }
 
 /// Look up a registered plugin or fail with `NOT_FOUND`.
@@ -639,11 +637,7 @@ pub fn get_plugin(conn: &Connection, name: &str) -> Result<PluginRecord> {
 pub fn list_plugins(conn: &Connection) -> Result<Vec<PluginRecord>> {
     let mut stmt = conn.prepare(&format!("SELECT {PLUGIN_COLS} FROM plugins ORDER BY name"))?;
     let rows = stmt.query_map([], map_plugin_row)?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?.0);
-    }
-    Ok(out)
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn digest_changed(rec: &PluginRecord, path: &Path, actual: &str) -> Mu3Error {
@@ -897,12 +891,6 @@ pub fn remove_plugin(conn: &Connection, name: &str) -> Result<()> {
 // Effects (write-ahead log)
 // ---------------------------------------------------------------------------
 
-fn now_plus_secs(s: u64) -> String {
-    (chrono::Utc::now() + chrono::Duration::seconds(s as i64))
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string()
-}
-
 /// Startup sweep: any `pending` effect whose deadline has passed is now `unknown`.
 ///
 /// Runs before every command, so it checks with a plain read first: an `UPDATE` takes the write
@@ -926,52 +914,34 @@ pub fn sweep_stale_effects(conn: &Connection) -> Result<usize> {
 }
 
 pub fn get_effect(conn: &Connection, effect_id: &str) -> Result<EffectRecord> {
-    let row = conn
-        .query_row(
-            "SELECT effect_id, workstream_id, plugin_name, method, subject_kind, subject_id,
-                    params_json, params_hash, status, result_json, deadline_at, created_at, updated_at
-             FROM effects WHERE effect_id = ?1",
-            params![effect_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<i64>>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, String>(10)?,
-                    r.get::<_, String>(11)?,
-                    r.get::<_, String>(12)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((eid, ws, plugin, method, sk, si, pj, ph, st, rj, dl, ca, ua)) = row else {
+    let mut stmt = conn.prepare(
+        "SELECT effect_id, workstream_id, plugin_name, method, subject_kind, subject_id,
+                params_json, params_hash, status, result_json, deadline_at, created_at, updated_at
+         FROM effects WHERE effect_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![effect_id])?;
+    let Some(r) = rows.next()? else {
         return Err(Mu3Error::NotFound(format!(
             "effect '{effect_id}' not found"
         )));
     };
-    let status = EffectStatus::parse(&st)
-        .ok_or_else(|| Mu3Error::InvalidInput(format!("effect {eid} has invalid status '{st}'")))?;
+    let status: String = r.get(8)?;
     Ok(EffectRecord {
-        effect_id: eid,
-        workstream_id: ws,
-        plugin_name: plugin,
-        method,
-        subject_kind: sk,
-        subject_id: si,
-        params: serde_json::from_str(&pj)?,
-        params_hash: ph,
-        status,
-        result: serde_json::from_str(&rj)?,
-        deadline_at: dl,
-        created_at: ca,
-        updated_at: ua,
+        effect_id: r.get(0)?,
+        workstream_id: r.get(1)?,
+        plugin_name: r.get(2)?,
+        method: r.get(3)?,
+        subject_kind: r.get(4)?,
+        subject_id: r.get(5)?,
+        params: serde_json::from_str(&r.get::<_, String>(6)?)?,
+        params_hash: r.get(7)?,
+        status: EffectStatus::parse(&status).ok_or_else(|| {
+            Mu3Error::InvalidInput(format!("effect {effect_id} has invalid status '{status}'"))
+        })?,
+        result: serde_json::from_str(&r.get::<_, String>(9)?)?,
+        deadline_at: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
     })
 }
 
@@ -1130,7 +1100,7 @@ pub fn begin_mutating_rpc(
             subject_id,
             serde_json::to_string(&params_value)?,
             params_hash,
-            now_plus_secs(timeout.as_secs() + EFFECT_DEADLINE_GRACE_SECS),
+            utc_in_secs((timeout.as_secs() + EFFECT_DEADLINE_GRACE_SECS) as i64),
             now,
         ],
     )?;

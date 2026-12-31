@@ -235,13 +235,6 @@ fn add_edge_in_tx(
             json!({ "unit": blocker.local_id }),
         ));
     }
-    if blocker.workstream_id != blocked.workstream_id {
-        return Err(refuse(
-            "EDGE_CROSS_WORKSTREAM",
-            "edges must stay within one workstream",
-            json!({}),
-        ));
-    }
     let existing: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM edges WHERE workstream_id=?1 AND blocker_id=?2 AND blocked_id=?3)",
         params![ws.id, blocker.id, blocked.id],
@@ -412,16 +405,26 @@ pub(super) fn valid_current_run(
             run.status, run.kind
         )));
     }
-    if matches!(
-        run.disposition,
-        Some(Disposition::Dropped) | Some(Disposition::Deferred)
-    ) {
-        return Ok(Err(format!(
-            "current run {rid} was dispositioned {}",
-            run.disposition.map(|d| d.as_str()).unwrap_or("")
-        )));
+    if let Some(d @ (Disposition::Dropped | Disposition::Deferred)) = run.disposition {
+        return Ok(Err(format!("current run {rid} was dispositioned {d}")));
     }
     Ok(Ok(run))
+}
+
+/// Done explore and waved work runs without a disposition, among those matching `scope` (SQL over
+/// `?1`, bound to `id`).
+pub(super) fn undisposed_arms(conn: &Connection, scope: &str, id: i64) -> Result<Vec<Value>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT id, kind, wave FROM runs WHERE {scope} AND status = 'done' AND disposition IS NULL
+         AND (kind = 'explore' OR (kind = 'work' AND wave IS NOT NULL)) ORDER BY created_at, id"
+    ))?;
+    qall(&mut stmt, [id], |r| {
+        Ok(json!({
+            "run": r.get::<_, String>(0)?,
+            "kind": r.get::<_, String>(1)?,
+            "wave": r.get::<_, Option<String>>(2)?,
+        }))
+    })
 }
 
 /// Close Guard conditions 1-5 (database only) plus the `(unit, run)` landing
@@ -465,17 +468,7 @@ pub(super) fn unit_db_checks(conn: &Connection, unit: &Unit) -> Result<DbChecks>
     }
 
     // 3. no implicit drops.
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, kind, wave FROM runs WHERE unit_id = ?1 AND status = 'done' AND disposition IS NULL
-         AND (kind = 'explore' OR (kind = 'work' AND wave IS NOT NULL)) ORDER BY created_at, id",
-    )?;
-    let undisposed: Vec<Value> = qall(&mut stmt, [unit.id], |r| {
-        Ok(json!({
-            "run": r.get::<_, String>(0)?,
-            "kind": r.get::<_, String>(1)?,
-            "wave": r.get::<_, Option<String>>(2)?,
-        }))
-    })?;
+    let undisposed = undisposed_arms(conn, "unit_id = ?1", unit.id)?;
     if !undisposed.is_empty() {
         out.push(viol(
             "UNDISPOSED_ARMS",

@@ -167,15 +167,12 @@ pub(crate) fn init_cmd(a: &InitArgs) -> Result<Out> {
             || !rep.would_update.is_empty()
             || !rep.would_remove.is_empty()
         {
-            let mut argv = vec!["init".to_string()];
+            let mut argv = vec!["mu3".to_string(), "init".into()];
             if !a.harness.is_empty() {
                 argv.push("--harness".into());
                 argv.push(a.harness.join(","));
             }
-            next.push(NextHint::new(
-                std::iter::once("mu3".to_string()).chain(argv),
-                "Apply the planned changes",
-            ));
+            next.push(NextHint::new(argv, "Apply the planned changes"));
         }
     } else {
         next.push(hint!("Verify the installation"; "doctor"));

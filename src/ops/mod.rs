@@ -45,7 +45,8 @@ pub use ws::*;
 // Small helpers
 // ---------------------------------------------------------------------------
 
-fn refuse(code: &'static str, message: impl Into<String>, details: Value) -> Mu3Error {
+/// A guard refusal without `next` hints.
+pub fn refuse(code: &'static str, message: impl Into<String>, details: Value) -> Mu3Error {
     Mu3Error::GuardRefused {
         code,
         message: message.into(),
@@ -285,14 +286,14 @@ fn wsp_row(r: &Row<'_>) -> rusqlite::Result<WorkspaceRecord> {
     })
 }
 
-fn ws_by_id(conn: &Connection, id: i64) -> Result<Workstream> {
+pub fn ws_by_id(conn: &Connection, id: i64) -> Result<Workstream> {
     conn.prepare_cached(&format!("SELECT {WS_COLS} FROM workstreams WHERE id = ?1"))?
         .query_row([id], ws_row)
         .optional()?
         .ok_or_else(|| Mu3Error::NotFound(format!("workstream id {id} not found")))
 }
 
-fn unit_by_id(conn: &Connection, id: i64) -> Result<Unit> {
+pub fn unit_by_id(conn: &Connection, id: i64) -> Result<Unit> {
     conn.prepare_cached(&format!("SELECT {UNIT_COLS} FROM units WHERE id = ?1"))?
         .query_row([id], unit_row)
         .optional()?
@@ -315,7 +316,7 @@ fn find_run(conn: &Connection, run_id: &str) -> Result<Option<Run>> {
         .optional()?)
 }
 
-fn require_run(conn: &Connection, run_id: &str) -> Result<Run> {
+pub fn run_get(conn: &Connection, run_id: &str) -> Result<Run> {
     find_run(conn, run_id)?.ok_or_else(|| Mu3Error::NotFound(format!("run '{run_id}' not found")))
 }
 

@@ -563,6 +563,20 @@ fn status_overview_is_the_default_status_output() {
 }
 
 #[test]
+fn status_counts_agree_with_the_default_units() {
+    let (_dir, path) = temp_db();
+    populate(&open_db(&path).unwrap());
+    let status = &mu3(&path, &["status", "--ws", "w"])["data"];
+    let units = status["units"].as_array().unwrap();
+    let mut by_status = std::collections::BTreeMap::new();
+    for u in units {
+        *by_status.entry(u["status"].as_str().unwrap()).or_insert(0) += 1;
+    }
+    assert_eq!(status["counts"]["units_total"], units.len());
+    assert_eq!(status["counts"]["units_by_status"], json!(by_status));
+}
+
+#[test]
 fn status_snapshot_reads_runs_once_and_derives_open_waves() {
     let (_dir, path) = temp_db();
     let mut c = open_db(&path).unwrap();

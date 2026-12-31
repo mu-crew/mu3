@@ -37,6 +37,7 @@ use mu3::ops::{
 use mu3::plugin;
 
 pub(crate) use args::*;
+pub(crate) use mu3::ops::refuse as guard;
 
 // ===========================================================================
 // Output plumbing
@@ -52,15 +53,6 @@ pub(crate) fn ok<T: Serialize>(data: T, next: Vec<NextHint>) -> Result<Out> {
         data: serde_json::to_value(data)?,
         next,
     })
-}
-
-pub(crate) fn guard(code: &'static str, message: impl Into<String>, details: Value) -> Mu3Error {
-    Mu3Error::GuardRefused {
-        code,
-        message: message.into(),
-        details,
-        next: vec![],
-    }
 }
 
 /// Writes one envelope line straight to the descriptor: `std::io::Stdout` reports success when
@@ -146,19 +138,6 @@ impl Ctx {
 // ===========================================================================
 // Shared helpers
 // ===========================================================================
-
-pub(crate) fn ws_by_row_id(conn: &Connection, id: i64) -> Result<Workstream> {
-    ops::ws_list(conn, true)?
-        .into_iter()
-        .find(|w| w.id == id)
-        .ok_or_else(|| Mu3Error::NotFound(format!("workstream id {id} not found")))
-}
-
-pub(crate) fn unit_by_row_id(conn: &Connection, ws: &Workstream, id: i64) -> Result<Option<Unit>> {
-    Ok(ops::unit_list(conn, &ws.name, None)?
-        .into_iter()
-        .find(|u| u.id == id))
-}
 
 pub(crate) fn ws_repo(ws: &Workstream) -> Result<PathBuf> {
     match &ws.repo {
@@ -262,7 +241,6 @@ fn landing_inputs<'a>(
     })
 }
 
-/// Closure body for `ops::unit_state` / `ops::ws_close`.
 pub(crate) fn live_solid(conn: &Connection, ws: &Workstream, run: &Run) -> Result<bool> {
     let check = landing_inputs(conn, ws, run, None)?.evaluate(&ws.target_ref)?;
     Ok(check.rung.is_solid())
