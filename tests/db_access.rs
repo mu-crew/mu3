@@ -220,6 +220,7 @@ fn plans(c: &mut Connection, f: impl FnOnce(&Connection)) -> Vec<(String, Vec<St
 fn hot_queries_use_lookup_indexes_and_never_scan_a_table() {
     let (_dir, path) = temp_db();
     let mut c = open_db(&path).unwrap();
+    assert_eq!(lookup_indexes(&c), INDEXES);
     populate(&c);
     let plans = plans(&mut c, |c| {
         assert!(!next_queue(c, Some("w")).unwrap().is_empty());
@@ -411,14 +412,6 @@ fn stats_and_worktree_projections_match_the_full_runs() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn fresh_database_gets_lookup_indexes() {
-    let (_dir, path) = temp_db();
-    let c = open_db(&path).unwrap();
-    assert_eq!(lookup_indexes(&c), INDEXES);
-    assert_eq!(user_version(&c), SCHEMA_VERSION);
-}
-
-#[test]
 fn legacy_database_gains_indexes_once_without_a_version_bump() {
     let (_dir, path) = temp_db();
     let observer = legacy_db(&path);
@@ -563,20 +556,6 @@ fn status_overview_is_the_default_status_output() {
 }
 
 #[test]
-fn status_counts_agree_with_the_default_units() {
-    let (_dir, path) = temp_db();
-    populate(&open_db(&path).unwrap());
-    let status = &mu3(&path, &["status", "--ws", "w"])["data"];
-    let units = status["units"].as_array().unwrap();
-    let mut by_status = std::collections::BTreeMap::new();
-    for u in units {
-        *by_status.entry(u["status"].as_str().unwrap()).or_insert(0) += 1;
-    }
-    assert_eq!(status["counts"]["units_total"], units.len());
-    assert_eq!(status["counts"]["units_by_status"], json!(by_status));
-}
-
-#[test]
 fn status_snapshot_reads_runs_once_and_derives_open_waves() {
     let (_dir, path) = temp_db();
     let mut c = open_db(&path).unwrap();
@@ -661,6 +640,15 @@ fn status_sections_match_slices_of_the_full_snapshot() {
         .collect();
     assert_eq!(default["units"], json!(units));
     assert_eq!(default["counts"], counts);
+
+    // The default output agrees with itself, even if both serializers project a wrong status.
+    let units = default["units"].as_array().unwrap();
+    let mut by_status = std::collections::BTreeMap::new();
+    for u in units {
+        *by_status.entry(u["status"].as_str().unwrap()).or_insert(0) += 1;
+    }
+    assert_eq!(default["counts"]["units_total"], units.len());
+    assert_eq!(default["counts"]["units_by_status"], json!(by_status));
 
     // Each section, alone and combined, is exactly a slice of the above.
     let sections: [(&str, &[&str]); 7] = [

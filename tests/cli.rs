@@ -1047,36 +1047,6 @@ fn plugin_digest_change_is_refused_and_flaky_effects_reconcile() {
     ok(&e, &["plugin", "add", "flaky", "--update", "--", s(&plug)]);
 }
 
-#[test]
-fn effect_resolve_manual() {
-    let e = env();
-    let plug = write_plugin(&e, "flaky", FLAKY_ARMS);
-    ok(&e, &["plugin", "add", "flaky", "--", s(&plug)]);
-    ok(&e, &["ws", "init", "w"]);
-    // Crash an acquire to get an `unknown` effect with no plugin recovery used.
-    let r = refused(
-        &e,
-        &["host", "acquire", "h3", "--plugin", "flaky"],
-        1,
-        "EFFECT_OUTCOME_UNKNOWN",
-    );
-    let eff = str_of(&r.json["error"]["details"]["effect_id"]);
-    let r = ok(
-        &e,
-        &[
-            "effect",
-            "resolve",
-            &eff,
-            "--not-applied",
-            "--reason",
-            "operator confirmed nothing was created",
-        ],
-    );
-    assert_eq!(r.data()["effect"]["status"], "not_applied");
-    let r = ok(&e, &["host", "list"]);
-    assert_eq!(r.data()["hosts"][0]["state"], "released");
-}
-
 // ---------------------------------------------------------------------------
 // Misc invariants through the CLI
 // ---------------------------------------------------------------------------
@@ -1562,7 +1532,7 @@ fn host_acquire_refused_while_unknown_and_workspace_remove_refused_while_pending
     ok(&e, &["ws", "init", "w"]);
 
     // A crashed acquire parks the host as `unknown`; acquiring the same name again is refused.
-    refused(
+    let crashed = refused(
         &e,
         &["host", "acquire", "h2", "--plugin", "flaky"],
         1,
@@ -1582,6 +1552,24 @@ fn host_acquire_refused_while_unknown_and_workspace_remove_refused_while_pending
         ],
     );
     assert_eq!(r.data()["rows"][0]["n"], 1, "no second acquire was spawned");
+
+    // Resolving the effect by hand, with no plugin recovery, releases the host.
+    let acquire_eid = str_of(&crashed.json["error"]["details"]["effect_id"]);
+    let r = ok(
+        &e,
+        &[
+            "effect",
+            "resolve",
+            &acquire_eid,
+            "--not-applied",
+            "--reason",
+            "operator confirmed nothing was created",
+        ],
+    );
+    assert_eq!(r.data()["effect"]["status"], "not_applied");
+    let r = ok(&e, &["host", "list"]);
+    assert_eq!(r.data()["hosts"][0]["name"], "h2");
+    assert_eq!(r.data()["hosts"][0]["state"], "released");
 
     // --base-sha must be a full object id.
     let sha = "a".repeat(40);

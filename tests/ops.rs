@@ -977,15 +977,6 @@ fn fail_verdict_on_current_head_blocks_until_later_pass_supersedes() {
 }
 
 #[test]
-fn earlier_pass_does_not_supersede_later_fail() {
-    let (_d, c) = setup();
-    code_unit_ready(&c, "u", "h");
-    verdict_run(&c, "u", RunKind::Review, Some("h"), Verdict::Pass);
-    verdict_run(&c, "u", RunKind::Review, Some("h"), Verdict::Fail);
-    assert_done_blocked(&c, "u", "UNSUPERSEDED_FAIL_VERDICT");
-}
-
-#[test]
 fn none_deliverable_units_scope_verdicts_to_null_subject_sha() {
     let (_d, c) = setup();
     add(&c, "g", UnitKind::Goal);
@@ -2651,6 +2642,15 @@ const REFERENCE_UNSUPERSEDED: &str = "
           AND p.settle_seq > f.settle_seq)
     ORDER BY f.settle_seq, f.id";
 
+/// The generated histories insert rows directly and dry-run the guard; this one settles real runs
+/// and tries a real close.
+fn earlier_pass_does_not_supersede_later_fail(c: &Connection) {
+    code_unit_ready(c, "u", "h");
+    verdict_run(c, "u", RunKind::Review, Some("h"), Verdict::Pass);
+    verdict_run(c, "u", RunKind::Review, Some("h"), Verdict::Fail);
+    assert_done_blocked(c, "u", "UNSUPERSEDED_FAIL_VERDICT");
+}
+
 #[test]
 fn verdict_supersession_matches_the_pairwise_reference() {
     let (_d, c) = setup();
@@ -2694,14 +2694,14 @@ fn verdict_supersession_matches_the_pairwise_reference() {
         ])
         .unwrap();
     };
+    // Later passes on another unit must never count.
+    for choice in 0..n {
+        insert(noise, choice, choice, Some(1_000));
+    }
     // How many histories left some fail standing / cleared every fail they had.
     let (mut standing, mut cleared) = (0, 0);
     let mut check = |history: &[(usize, Option<i64>)]| {
         let tx = c.unchecked_transaction().unwrap();
-        // Later passes on another unit must never count.
-        for choice in 0..n {
-            insert(noise, choice, choice, Some(1_000));
-        }
         for (local_id, unit, scope) in units {
             for (i, (choice, seq)) in history.iter().enumerate() {
                 insert(unit, i, *choice, *seq);
@@ -2763,6 +2763,8 @@ fn verdict_supersession_matches_the_pairwise_reference() {
         check(&history);
     }
     assert!(standing > 1_000 && cleared > 100, "{standing} / {cleared}");
+
+    earlier_pass_does_not_supersede_later_fail(&c);
 }
 
 // ---------------------------------------------------------------------------

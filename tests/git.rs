@@ -557,8 +557,12 @@ fn evil_clean_filter_never_runs_during_observe_worktree() {
     );
     git(&d, &["config", "filter.evil.required", "true"]);
     // Make f.txt stat-dirty so a naive `git status` has to re-hash it through the clean filter.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
-    fs::write(d.join("f.txt"), lines("f")).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(d.join("f.txt"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+        .unwrap();
 
     let obs = observe_worktree(&d).expect("observe must not fail on required filters");
     assert!(obs.dirty, "untracked .gitattributes is still reported");
