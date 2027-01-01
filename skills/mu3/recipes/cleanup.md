@@ -8,10 +8,13 @@ Re-entering old work ("catch me up", is this PR still worth it?) is
 [catch-up](catch-up.md), not this recipe.
 
 **Safety rule:** preview before deleting anything outside `mu3`'s managed state. Never
-force-remove dirty or unlanded worktrees, or delete unmerged branches, without human
-confirmation. Stop or remove a task-started process or resource only by a **recorded
-handle** — a task id, a PID after checking its command line, or a named DB/branch. Port,
-process name, and pattern are not handles.
+force-remove a dirty worktree, truly unmerged/unpushed commits, or an open workstream with
+unfinished work without human confirmation. Clean (`git status --short` empty) worktrees and
+local branches whose PR is verified `MERGED` on the forge at the exact worktree `HEAD` (e.g.
+squash-merged on GitHub) are already landed and safe to remove automatically. Stop or remove
+a task-started process or resource only by a **recorded handle** — a task id, a PID after
+checking its command line, or a named DB/branch. Port, process name, and pattern are not
+handles.
 
 ## 1. T3 Code teardown
 
@@ -33,6 +36,25 @@ process name, and pattern are not handles.
   mu3 wt prune --ws <ws> --dry-run
   mu3 wt prune --ws <ws>
   ```
+- **Reconcile squash-merged PRs:** when PRs were squash-merged on GitHub instead of merged via
+  `mu3 land`, `mu3 wt prune` skips them as `unlanded` and `mu3 ws close` trips Close Guard.
+  For each skipped worktree:
+  1. Confirm `git -C <wt> status --short` is empty (clean).
+  2. Verify the branch's PR is `MERGED` into the target branch at the exact worktree `HEAD`
+     (`gh api "repos/<owner>/<repo>/pulls?state=closed&head=<owner>:<branch>"` shows
+     `merged_at != null` and `head.sha == $(git -C <wt> rev-parse HEAD)`), or that `HEAD` is
+     already an ancestor of `origin/main`.
+  3. If verified clean + merged, tear it down without pausing:
+     ```bash
+     mu3 wt rm --ws <ws> <unit> --force --reason "PR #<n> merged (<merge_sha>)"
+     git -C <repo> branch -D <branch>
+     ```
+  4. Once every unit in `<ws>` is either terminal or verified-merged, close and archive it:
+     ```bash
+     mu3 ws close <ws> --force --reason "All PRs merged"
+     mu3 ws archive <ws>
+     ```
+  5. If a worktree is dirty or has unpushed/unmerged commits, stop and ask before forcing.
 - **T3 & manual worktrees:** audit with `t3_worktree_list` and `git -C <repo> worktree list`.
   Leave T3-owned delegate worktrees to T3 Code; remove only manual external-sandbox
   worktrees/branches you created directly (`git worktree remove <path>` +
