@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.8 (2026-12-31)
+
+### Changed
+
+- `/mu3-cleanup` and `recipes/cleanup.md` now automatically reconcile clean worktrees whose branch has a verified `MERGED` PR matching `HEAD` (removing the worktree, deleting the squash-merged local branch, and closing/archiving the workstream once all units are terminal or merged), pausing only for dirty worktrees, unmerged commits, or unfinished open workstreams.
+
 ## 0.2.7 (2026-12-31)
 
 ### Fixed
