@@ -25,10 +25,10 @@ jobs:
         runner: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # Linux checks the Nix devshell and package. On macOS, setting up Nix took about two thirds of
       # the job, so it runs the same gate on native Rust.
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
         if: runner.os == 'Linux'
       - uses: DeterminateSystems/magic-nix-cache-action@main
         if: runner.os == 'Linux'
@@ -73,8 +73,8 @@ jobs:
   msrv:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
       - uses: DeterminateSystems/magic-nix-cache-action@main
       - uses: Swatinem/rust-cache@v2
         with:
@@ -84,8 +84,8 @@ jobs:
   package:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
       - uses: DeterminateSystems/magic-nix-cache-action@main
       - uses: Swatinem/rust-cache@v2
         with:
